@@ -61,6 +61,9 @@ const (
 	defaultMaxQueueSize       = 2048
 	defaultMaxExportBatchSize = 100
 	defaultBatchTimeout       = 5 * time.Second
+	// defaultMaxQueueBytes caps the estimated attribute bytes held by spans
+	// waiting for export. See deliveryQueue.
+	defaultMaxQueueBytes int64 = 128 << 20
 )
 
 // tracerName is the instrumentation scope used by this SDK's own wrappers.
@@ -100,6 +103,23 @@ type Config struct {
 	// spans. It defaults to false and may also be enabled with
 	// NEATLOGS_UPLOADS_ENABLED=true. Uploads use the same API key and endpoint.
 	EnableUploads bool
+
+	// SpoolDir is where spans wait on disk when the in-memory delivery queue is
+	// over its byte budget (for example while the exporter is stalled). They are
+	// replayed in order once export recovers, so capture is not dropped. When
+	// SpoolDir is set, spans left on disk at exit are also replayed by the next
+	// process that starts with the same directory; use one directory per process.
+	// When empty, a private temporary directory is used for this process only and
+	// removed once empty. Spooled spans are written before Mask runs, so a
+	// pipeline with a Mask callback only spools when SpoolDir is set explicitly.
+	// Files are created 0600 in a 0700 directory.
+	SpoolDir string
+
+	// SpoolMaxBytes caps the spool's disk use. Zero means 1 GiB. A negative value
+	// disables the spool, which restores whole-span drops (counted in
+	// span_queue_byte_drops) when the byte budget is full. At the cap, or if the
+	// disk is unwritable, spans are dropped and counted in span_spool_drops.
+	SpoolMaxBytes int64
 
 	// Mask transforms a cloned, normalized span on the batch-export worker.
 	// Callbacks run serially. Errors and nil results fail closed: the original
@@ -341,7 +361,7 @@ func initializationSignature(cfg Config, options initOptions) string {
 	}
 	keyDigest := sha256.Sum256([]byte(apiKey))
 	return fmt.Sprintf(
-		"key=%x|endpoint=%s|workflow=%s|tags=%q|debug=%t|rate=%g|disable=%t|uploads=%s|mask=%s|exporter=%s|signals=%t/%t|doctor=%t",
+		"key=%x|endpoint=%s|workflow=%s|tags=%q|debug=%t|rate=%g|disable=%t|uploads=%s|mask=%s|exporter=%s|signals=%t/%t|doctor=%t|spool=%q/%d",
 		keyDigest,
 		endpoint,
 		resolvedWorkflowNameFrom(cfg),
@@ -355,6 +375,8 @@ func initializationSignature(cfg Config, options initOptions) string {
 		cfg.EnableSignalHandlers,
 		cfg.DisableSignalHandlers,
 		options.doctorProbe,
+		cfg.SpoolDir,
+		cfg.SpoolMaxBytes,
 	)
 }
 
@@ -402,6 +424,26 @@ func disableExportEnvSet() bool {
 
 // buildSDKRuntime constructs one private provider. Supplying a custom exporter
 // transfers its shutdown ownership to the returned runtime.
+// defaultMaxSpanAttributes mirrors the Python and TypeScript SDKs
+// (_DEFAULT_MAX_SPAN_ATTRIBUTES / spanLimits.attributeCountLimit): OTel's
+// default of 128 span attributes silently drops semantic attributes when
+// instrumenting LLM apps (chat history, retrieval docs, tool IO).
+const defaultMaxSpanAttributes = 10_000
+
+// spanLimitsForCaptureEverything raises the span attribute budget to match
+// the Python and TypeScript SDKs. Explicit OTel limits via env vars win; the
+// SDK already reads OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT /
+// OTEL_ATTRIBUTE_COUNT_LIMIT when building its defaults.
+func spanLimitsForCaptureEverything() sdktrace.SpanLimits {
+	if strings.TrimSpace(os.Getenv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT")) != "" ||
+		strings.TrimSpace(os.Getenv("OTEL_ATTRIBUTE_COUNT_LIMIT")) != "" {
+		return sdktrace.NewSpanLimits()
+	}
+	limits := sdktrace.NewSpanLimits()
+	limits.AttributeCountLimit = defaultMaxSpanAttributes
+	return limits
+}
+
 func buildSDKRuntime(ctx context.Context, cfg Config, io initOptions) (*sdkRuntime, *url.URL, bool, error) {
 	apiKey := strings.TrimSpace(cfg.APIKey)
 	if apiKey == "" {
@@ -461,6 +503,7 @@ func buildSDKRuntime(ctx context.Context, cfg Config, io initOptions) (*sdkRunti
 		tpOpts,
 		sdktrace.WithResource(buildResource(ctx, cfg, io.doctorProbe)),
 		sdktrace.WithSampler(datasetCaptureSampler{base: sdktrace.ParentBased(sdktrace.TraceIDRatioBased(sampleRate)), registry: datasetCaptures}),
+		sdktrace.WithSpanLimits(spanLimitsForCaptureEverything()),
 	)
 
 	var mediaStore *internalmedia.Store
@@ -503,8 +546,12 @@ func buildSDKRuntime(ctx context.Context, cfg Config, io initOptions) (*sdkRunti
 			sdktrace.WithBatchTimeout(defaultBatchTimeout),
 		)
 		byteLimited.uploads = uploads
+		spool := openSpanSpool(cfg)
+		if spool != nil {
+			delivery.spoolPending = spool.pendingCount
+		}
 		tpOpts = append(tpOpts, sdktrace.WithSpanProcessor(&boundedSpanProcessor{
-			next: batchProcessor, queue: queue, media: mediaStore,
+			next: batchProcessor, queue: queue, media: mediaStore, spool: spool,
 		}))
 		io.delivery = delivery
 	}
@@ -668,4 +715,32 @@ func shortSourcePath(file string) string {
 	default:
 		return parts[len(parts)-2] + "." + parts[len(parts)-1]
 	}
+}
+
+// openSpanSpool opens the overflow spool for cfg, or returns nil when it is
+// disabled or cannot be created. Failing to open it is not fatal: the pipeline
+// then keeps the whole-span drop behavior and counts the drops.
+func openSpanSpool(cfg Config) *spanSpool {
+	if cfg.SpoolMaxBytes < 0 {
+		return nil
+	}
+	dir, owned := cfg.SpoolDir, false
+	if dir == "" {
+		if cfg.Mask != nil {
+			return nil
+		}
+		made, err := os.MkdirTemp("", "neatlogs-spool-")
+		if err != nil {
+			return nil
+		}
+		dir, owned = made, true
+	}
+	spool, err := newSpanSpool(dir, owned, cfg.SpoolMaxBytes)
+	if err != nil {
+		if owned {
+			_ = os.RemoveAll(dir)
+		}
+		return nil
+	}
+	return spool
 }
