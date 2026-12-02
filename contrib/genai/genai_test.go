@@ -1414,7 +1414,7 @@ func TestInputMessageBudgetPreservesResponseAndUsage(t *testing.T) {
 	assertIntAttribute(t, got.Attributes(), attrs.LLMTokenCompletion, 7)
 	assertIntAttribute(t, got.Attributes(), attrs.LLMTokenTotal, 18)
 	kept := tailKept(t, got.Attributes())
-	assertIntAttribute(t, got.Attributes(), attrs.LLMInputMessagesTruncated, messages-kept)
+	assertIntAttribute(t, got.Attributes(), llmInputMessagesTruncatedAttr, messages-kept)
 	// The most recent message (the current prompt) must always survive.
 	assertStringAttribute(t, got.Attributes(), attrs.LLMInputMessagePrefix+fmt.Sprintf("%d.content", kept-1), fmt.Sprintf("history message %d", messages-1))
 	if got.DroppedAttributes() != 0 {
@@ -1448,7 +1448,7 @@ func TestInputMessageBudgetKeepsShortConversationsWhole(t *testing.T) {
 	got := ended[0]
 	assertStringAttribute(t, got.Attributes(), attrs.LLMInputMessagePrefix+"0.content", "first")
 	assertStringAttribute(t, got.Attributes(), attrs.LLMInputMessagePrefix+"2.content", "third")
-	if _, ok := findAttribute(got.Attributes(), attrs.LLMInputMessagesTruncated); ok {
+	if _, ok := findAttribute(got.Attributes(), llmInputMessagesTruncatedAttr); ok {
 		t.Fatal("short conversation must not record truncated input messages")
 	}
 }
