@@ -128,10 +128,6 @@ const (
 	LLMToolCallPrefix      = "neatlogs.llm.tool_calls."
 	LLMToolPrefix          = "neatlogs.llm.tools."
 	LLMToolsTruncated      = "neatlogs.llm.tools_truncated_count"
-	// LLMInputMessagesTruncated counts the oldest input messages left off the
-	// span because the input-history attribute budget was exhausted; the most
-	// recent messages are always kept.
-	LLMInputMessagesTruncated = "neatlogs.llm.input_messages_truncated_count"
 )
 
 // Span-kind values (lowercase normalized forms; full vocabulary in the JSON).
