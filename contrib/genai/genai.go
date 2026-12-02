@@ -278,7 +278,7 @@ func setInputMessages(span trace.Span, contents []*genai.Content, config *genai.
 		idx++
 	}
 	if truncated > 0 {
-		span.SetAttributes(attribute.Int(attrs.LLMInputMessagesTruncated, truncated))
+		span.SetAttributes(attribute.Int(llmInputMessagesTruncatedAttr, truncated))
 	}
 }
 
@@ -389,6 +389,11 @@ const (
 	inputMessageBaseAttributes = 2
 	mediaReferenceAttributes   = 10
 )
+
+// llmInputMessagesTruncatedAttr counts omitted oldest input messages. Local to
+// this published module because contrib modules build against the latest
+// released root; move to internal/attributes once a root release carries it.
+const llmInputMessagesTruncatedAttr = "neatlogs.llm.input_messages_truncated_count"
 
 type capturedToolDefinition struct {
 	toolType          string
