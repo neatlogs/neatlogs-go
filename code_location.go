@@ -23,6 +23,9 @@ const (
 )
 
 func manualSpanCodeLocation() []attribute.KeyValue {
+	if !codeLocationCaptureEnabled() {
+		return nil
+	}
 	var pcs [1]uintptr
 	// Skip runtime.Callers, this helper, startTypedSpan, and Trace or StartSpan.
 	if runtime.Callers(4, pcs[:]) == 0 {
@@ -128,9 +131,7 @@ func (p *codeProvenanceProcessor) OnStart(_ context.Context, s sdktrace.ReadWrit
 	if s.Name() == completionMarkerName {
 		return
 	}
-	if !s.Parent().IsValid() {
-		applyVCSDirty(s)
-	}
+	applyVCSDirty(s)
 	if !p.captureCallSite {
 		return
 	}
@@ -146,22 +147,9 @@ func (p *codeProvenanceProcessor) OnStart(_ context.Context, s sdktrace.ReadWrit
 }
 
 func applyVCSDirty(s sdktrace.ReadWriteSpan) {
-	resource := s.Resource()
-	if resource == nil {
-		return
-	}
-	for _, kv := range resource.Attributes() {
-		if kv.Key == vcsDirtyKey {
-			return
-		}
-	}
-	for _, kv := range resource.Attributes() {
-		if kv.Key == vcsRevisionKey {
-			if dirty, ok := vcsDirtyFor(kv.Value.AsString()); ok {
-				s.SetAttributes(attribute.Bool(vcsDirtyKey, dirty))
-			}
-			return
-		}
+	revision, ok := s.Resource().Set().Value(vcsRevisionKey)
+	if ok && vcsKnownDirty(revision.AsString()) {
+		s.SetAttributes(attribute.Bool(vcsDirtyKey, true))
 	}
 }
 

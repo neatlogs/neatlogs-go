@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -55,5 +56,26 @@ func TestProviderSpanCallSiteCanBeTurnedOff(t *testing.T) {
 	attrs, _ := providerSpanAttributes(t)
 	if got, ok := attrs["neatlogs.code.file.path"]; ok {
 		t.Fatalf("captured %v while disabled", got)
+	}
+}
+
+func TestTurningCaptureOffCoversTrace(t *testing.T) {
+	t.Setenv("NEATLOGS_CAPTURE_CODE_LOCATION", "false")
+	ctx := context.Background()
+	sink := tracetest.NewInMemoryExporter()
+	shutdown, err := neatlogs.Init(ctx, neatlogs.Config{WorkflowName: "callsite"}, neatlogs.WithExporter(sink))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shutdown(ctx)
+	_, _, end := neatlogs.Trace(ctx, "inline")
+	end()
+	neatlogs.Flush(ctx)
+	for _, span := range sink.GetSpans() {
+		for _, kv := range span.Attributes {
+			if strings.Contains(string(kv.Key), "code.") {
+				t.Fatalf("span %q recorded %s while disabled", span.Name, kv.Key)
+			}
+		}
 	}
 }

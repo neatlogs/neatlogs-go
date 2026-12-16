@@ -155,10 +155,11 @@ delays your agent code.
 
 Every trace records which commit of your repository produced it (`vcs.ref.head.revision`,
 `vcs.ref.head.name`, `vcs.repository.url.full`). The SDK takes the first of: `Release` /
-`NEATLOGS_RELEASE` when it is a full commit SHA, `OTEL_RESOURCE_ATTRIBUTES`, your host's or CI's
-commit variable (Vercel, Render, Railway, Heroku, GitHub Actions, GitLab CI, AWS CodeBuild and
-others), the commit `go build` stamps into the binary, then the `.git` folder above the working
-directory. Credentials in repository URLs are never sent. Spans the SDK captures automatically
+`NEATLOGS_RELEASE` when it is a full commit SHA, `vcs.*` values in `OTEL_RESOURCE_ATTRIBUTES`, the
+commit `go build` stamps into the binary, the `.git` checkout in the working directory, then your
+host's or CI's commit variable (Vercel, Render, Railway, Heroku, GitHub Actions, GitLab CI, AWS
+CodeBuild and others). Credentials in repository URLs are never sent. `neatlogs.vcs.dirty` is set
+when uncommitted changes were seen; its absence does not mean the checkout was clean. Spans the SDK captures automatically
 also record the file and line of your code that started them. Turn these off with
 `NEATLOGS_VCS_DETECT=false` and `NEATLOGS_CAPTURE_CODE_LOCATION=false`.
 

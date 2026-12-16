@@ -2,7 +2,6 @@ package neatlogs
 
 import (
 	"context"
-	"encoding/json"
 	"net/url"
 	"os"
 	"os/exec"
@@ -19,10 +18,11 @@ import (
 
 // Which commit of the application's own repository this process is running.
 // Sources, first match wins: an explicit Release that is a full commit SHA
-// (Config.Release / NEATLOGS_RELEASE), OTEL_RESOURCE_ATTRIBUTES, a hosting or
-// CI platform's commit variable (trusted only when that platform's own marker
-// variable is set), the VCS stamp Go writes into the binary, then the .git
-// directory above the working directory.
+// (Config.Release / NEATLOGS_RELEASE), vcs.* attributes the application set in
+// OTEL_RESOURCE_ATTRIBUTES, the VCS stamp Go writes into the binary, the
+// checkout in the working directory, then a hosting or CI platform's commit
+// variable (trusted only when that platform's own marker variable is set).
+// Branch and repository are only combined with a commit they belong to.
 const (
 	vcsRevisionKey   = "vcs.ref.head.revision"
 	vcsBranchKey     = "vcs.ref.head.name"
@@ -30,6 +30,9 @@ const (
 	vcsDirtyKey      = "neatlogs.vcs.dirty"
 	vcsSourceKey     = "neatlogs.vcs.source"
 	releaseKey       = "neatlogs.provenance.release"
+
+	// The name OpenTelemetry used before vcs.ref.head.revision.
+	vcsDeprecatedRevisionKey = "vcs.repository.ref.revision"
 
 	vcsMaxFileBytes  = 1 << 20
 	vcsDirtyTimeout  = 2 * time.Second
@@ -41,22 +44,24 @@ var (
 	scpRemotePattern = regexp.MustCompile(`^(?:[^@/\s]+@)?([A-Za-z0-9.-]+):([^/\s][^\s]*)$`)
 
 	vcsDirtyMu     sync.Mutex
-	vcsDirtyChecks = map[string]*bool{}
+	vcsDirtyChecks = map[string]*vcsDirtyCheck{}
 )
 
 type vcsInfo struct {
 	revision, branch, repository, source string
-	dirty                                *bool
+	dirty                                bool
 	root                                 string
 }
 
+type vcsDirtyCheck struct{ changed bool }
+
 func (v vcsInfo) attributes() []attribute.KeyValue {
-	if v.revision == "" {
-		return nil
-	}
-	attrs := []attribute.KeyValue{
-		attribute.String(vcsRevisionKey, v.revision),
-		attribute.String(vcsSourceKey, v.source),
+	var attrs []attribute.KeyValue
+	if v.revision != "" {
+		attrs = append(attrs,
+			attribute.String(vcsRevisionKey, v.revision),
+			attribute.String(vcsSourceKey, v.source),
+		)
 	}
 	if v.branch != "" {
 		attrs = append(attrs, attribute.String(vcsBranchKey, v.branch))
@@ -64,8 +69,8 @@ func (v vcsInfo) attributes() []attribute.KeyValue {
 	if v.repository != "" {
 		attrs = append(attrs, attribute.String(vcsRepositoryKey, v.repository))
 	}
-	if v.dirty != nil {
-		attrs = append(attrs, attribute.Bool(vcsDirtyKey, *v.dirty))
+	if v.dirty {
+		attrs = append(attrs, attribute.Bool(vcsDirtyKey, true))
 	}
 	return attrs
 }
@@ -169,29 +174,6 @@ func readSmallFile(path string) (string, bool) {
 	return string(content), true
 }
 
-func githubActionsCommit(env vcsEnv) (string, string) {
-	// On pull_request events GITHUB_SHA is a temporary merge commit: use the PR head.
-	if strings.HasPrefix(env("GITHUB_EVENT_NAME"), "pull_request") {
-		if content, ok := readSmallFile(env("GITHUB_EVENT_PATH")); ok {
-			var event struct {
-				PullRequest struct {
-					Head struct {
-						SHA string `json:"sha"`
-					} `json:"head"`
-				} `json:"pull_request"`
-			}
-			if json.Unmarshal([]byte(content), &event) == nil {
-				return validCommitSHA(event.PullRequest.Head.SHA), vcsText(env("GITHUB_HEAD_REF"))
-			}
-		}
-	}
-	branch := vcsText(env("GITHUB_HEAD_REF"))
-	if branch == "" {
-		branch = vcsText(env("GITHUB_REF_NAME"))
-	}
-	return env("GITHUB_SHA"), branch
-}
-
 type vcsPlatform struct {
 	source     string
 	markers    []string
@@ -250,8 +232,8 @@ var vcsPlatforms = []vcsPlatform{
 	},
 	{
 		source: "github_actions", markers: []string{"GITHUB_ACTIONS"},
-		commit: func(env vcsEnv) string { sha, _ := githubActionsCommit(env); return sha },
-		branch: func(env vcsEnv) string { _, branch := githubActionsCommit(env); return branch },
+		// On pull requests this is the merge commit, which is what CI checks out.
+		commit: envVar("GITHUB_SHA"), branch: envVar("GITHUB_REF_NAME"),
 		repository: func(env vcsEnv) string {
 			return joinRepositoryURL(env("GITHUB_SERVER_URL"), env("GITHUB_REPOSITORY"))
 		},
@@ -306,23 +288,22 @@ func vcsFromPlatform(env vcsEnv) vcsInfo {
 	return vcsInfo{}
 }
 
-func vcsFromOTelResource(ctx context.Context) vcsInfo {
+// vcsDeclared reads the vcs.* attributes the application set itself. The
+// revision is kept as written: it may not be a full SHA.
+func vcsDeclared(attrs []attribute.KeyValue) vcsInfo {
 	values := map[string]string{}
-	for _, kv := range resource.EnvironmentWithContext(ctx).Attributes() {
+	for _, kv := range attrs {
 		values[string(kv.Key)] = kv.Value.Emit()
 	}
-	sha := validCommitSHA(values[vcsRevisionKey])
-	if sha == "" {
-		sha = validCommitSHA(values["vcs.repository.ref.revision"])
-	}
-	if sha == "" {
-		return vcsInfo{}
-	}
-	return vcsInfo{
-		revision: sha, source: "otel",
+	declared := vcsInfo{
+		revision:   vcsText(values[vcsRevisionKey]),
 		branch:     vcsText(values[vcsBranchKey]),
 		repository: normalizeRepositoryURL(values[vcsRepositoryKey]),
 	}
+	if declared.revision == "" {
+		declared.revision = vcsText(values[vcsDeprecatedRevisionKey])
+	}
+	return declared
 }
 
 // vcsFromBuildInfo reads the commit `go build` stamps into the main binary.
@@ -343,12 +324,7 @@ func vcsFromBuildInfo(read func() (*debug.BuildInfo, bool)) vcsInfo {
 	if sha == "" {
 		return vcsInfo{}
 	}
-	result := vcsInfo{revision: sha, source: "go_buildinfo"}
-	if modified, ok := settings["vcs.modified"]; ok {
-		dirty := modified == "true"
-		result.dirty = &dirty
-	}
-	return result
+	return vcsInfo{revision: sha, source: "go_buildinfo", dirty: settings["vcs.modified"] == "true"}
 }
 
 func findGitDir(start string) (string, string) {
@@ -463,51 +439,63 @@ func defaultVCSSources() vcsSources {
 	return vcsSources{env: os.Getenv, cwd: cwd, buildInfo: debug.ReadBuildInfo}
 }
 
-func detectVCS(ctx context.Context, release string, sources vcsSources) vcsInfo {
-	if sha := validCommitSHA(release); sha != "" {
-		return withLocalDetails(vcsInfo{revision: sha, source: "release"}, sources)
-	}
-	switch strings.ToLower(strings.TrimSpace(sources.env("NEATLOGS_VCS_DETECT"))) {
+func vcsDetectionEnabled(env vcsEnv) bool {
+	switch strings.ToLower(strings.TrimSpace(env("NEATLOGS_VCS_DETECT"))) {
 	case "0", "false", "no":
-		return vcsInfo{}
+		return false
 	}
-	for _, detect := range []func() vcsInfo{
-		func() vcsInfo { return vcsFromOTelResource(ctx) },
-		func() vcsInfo { return vcsFromPlatform(sources.env) },
-		func() vcsInfo { return vcsFromBuildInfo(sources.buildInfo) },
-	} {
-		if found := detect(); found.revision != "" {
-			return withLocalDetails(found, sources)
-		}
-	}
-	local := readLocalGit(sources.cwd)
-	if local.revision != "" {
-		startVCSDirtyCheck(local.root, local.revision)
-	}
-	return local
+	return true
 }
 
-// withLocalDetails fills branch and repository from a local checkout that is
-// at the same commit; another checkout's details would describe other code.
-func withLocalDetails(found vcsInfo, sources vcsSources) vcsInfo {
-	switch strings.ToLower(strings.TrimSpace(sources.env("NEATLOGS_VCS_DETECT"))) {
-	case "0", "false", "no":
-		return found
+func detectVCS(release string, declared vcsInfo, sources vcsSources) vcsInfo {
+	var buildInfo, local, platform vcsInfo
+	if vcsDetectionEnabled(sources.env) {
+		buildInfo = vcsFromBuildInfo(sources.buildInfo)
+		local = readLocalGit(sources.cwd)
+		platform = vcsFromPlatform(sources.env)
 	}
-	local := readLocalGit(sources.cwd)
-	if local.revision != found.revision {
-		return found
+	details := vcsInfo{branch: declared.branch, repository: declared.repository}
+
+	var found vcsInfo
+	for _, candidate := range []vcsInfo{
+		{revision: validCommitSHA(release), source: "release"},
+		{revision: validCommitSHA(declared.revision), source: "otel"},
+		buildInfo, local, platform,
+	} {
+		if candidate.revision != "" {
+			found = candidate
+			break
+		}
 	}
-	if found.branch == "" {
-		found.branch = local.branch
+	if found.revision == "" {
+		return details
 	}
-	if found.repository == "" {
-		found.repository = local.repository
+
+	if strings.HasPrefix(found.revision, strings.ToLower(declared.revision)) {
+		found = found.completedBy(details)
 	}
-	if found.dirty == nil {
+	if buildInfo.revision == found.revision {
+		found.dirty = buildInfo.dirty
+	}
+	for _, donor := range []vcsInfo{local, platform} {
+		if donor.revision == found.revision {
+			found = found.completedBy(donor)
+		}
+	}
+	if local.revision == found.revision && found.source != "go_buildinfo" {
 		startVCSDirtyCheck(local.root, local.revision)
 	}
 	return found
+}
+
+func (v vcsInfo) completedBy(donor vcsInfo) vcsInfo {
+	if v.branch == "" {
+		v.branch = donor.branch
+	}
+	if v.repository == "" {
+		v.repository = donor.repository
+	}
+	return v
 }
 
 func gitCommandEnv() []string {
@@ -520,71 +508,80 @@ func gitCommandEnv() []string {
 	return env
 }
 
-func startVCSDirtyCheck(root, sha string) {
-	key := root + "\x00" + sha
-	vcsDirtyMu.Lock()
-	if _, started := vcsDirtyChecks[key]; started {
-		vcsDirtyMu.Unlock()
-		return
+func hasUncommittedChanges(root, sha string) bool {
+	git, err := exec.LookPath("git")
+	if err != nil {
+		return false
 	}
-	vcsDirtyChecks[key] = nil
+	ctx, cancel := context.WithTimeout(context.Background(), vcsDirtyTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, git, "-C", root, "status", "--porcelain=v2", "--branch", "--untracked-files=no")
+	cmd.Env = gitCommandEnv()
+	output, err := cmd.Output()
+	if err != nil {
+		return false
+	}
+	headMatches, changed := false, false
+	for _, line := range strings.Split(string(output), "\n") {
+		if line == "# branch.oid "+sha {
+			headMatches = true
+		} else if line != "" && !strings.HasPrefix(line, "#") {
+			changed = true
+		}
+	}
+	return headMatches && changed
+}
+
+func startVCSDirtyCheck(root, sha string) {
+	check := &vcsDirtyCheck{}
+	vcsDirtyMu.Lock()
+	vcsDirtyChecks[sha] = check
 	vcsDirtyMu.Unlock()
 
 	go func() {
-		git, err := exec.LookPath("git")
-		if err != nil {
-			return
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), vcsDirtyTimeout)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, git, "-C", root, "status", "--porcelain=v2", "--branch", "--untracked-files=no")
-		cmd.Env = gitCommandEnv()
-		output, err := cmd.Output()
-		if err != nil || len(output) > vcsMaxFileBytes {
-			return
-		}
-		lines := strings.Split(string(output), "\n")
-		headMatches, dirty := false, false
-		for _, line := range lines {
-			if line == "# branch.oid "+sha {
-				headMatches = true
-			} else if line != "" && !strings.HasPrefix(line, "#") {
-				dirty = true
-			}
-		}
-		if !headMatches {
-			return
-		}
+		changed := hasUncommittedChanges(root, sha)
 		vcsDirtyMu.Lock()
-		vcsDirtyChecks[key] = &dirty
+		check.changed = changed
 		vcsDirtyMu.Unlock()
 	}()
 }
 
-// vcsDirtyFor reports whether the work tree at sha had uncommitted changes.
-func vcsDirtyFor(sha string) (bool, bool) {
-	if sha == "" {
-		return false, false
-	}
+// vcsKnownDirty is true once uncommitted changes were seen at startup. False
+// means "not known", never "clean": the check skips untracked files and does
+// not see later edits.
+func vcsKnownDirty(sha string) bool {
 	vcsDirtyMu.Lock()
 	defer vcsDirtyMu.Unlock()
-	for key, value := range vcsDirtyChecks {
-		if value != nil && strings.HasSuffix(key, "\x00"+sha) {
-			return *value, true
-		}
-	}
-	return false, false
+	check := vcsDirtyChecks[sha]
+	return check != nil && check.changed
 }
 
-// releaseAttributes returns the release label and the running commit.
-func releaseAttributes(ctx context.Context, release string) []attribute.KeyValue {
-	release = strings.TrimSpace(release)
-	if release == "" {
-		release = strings.TrimSpace(os.Getenv("NEATLOGS_RELEASE"))
+// resolvedRelease is Config.Release, else NEATLOGS_RELEASE.
+func resolvedRelease(cfg Config) string {
+	if release := vcsText(cfg.Release); release != "" {
+		return release
 	}
-	var attrs []attribute.KeyValue
-	if release != "" && len(release) <= vcsMaxTextLength {
+	return vcsText(os.Getenv("NEATLOGS_RELEASE"))
+}
+
+// withVCS returns the resource naming one commit and its own repository,
+// without credentials in the repository URL.
+func withVCS(base *resource.Resource, release string, sources vcsSources) *resource.Resource {
+	found := detectVCS(release, vcsDeclared(base.Attributes()), sources)
+	attrs := make([]attribute.KeyValue, 0, base.Len()+6)
+	for _, kv := range base.Attributes() {
+		switch kv.Key {
+		case vcsRepositoryKey:
+			continue
+		case vcsRevisionKey, vcsDeprecatedRevisionKey, vcsBranchKey, vcsSourceKey, vcsDirtyKey:
+			if found.revision != "" {
+				continue
+			}
+		}
+		attrs = append(attrs, kv)
+	}
+	if release != "" {
 		attrs = append(attrs, attribute.String(releaseKey, release))
 	}
-	return append(attrs, detectVCS(ctx, release, defaultVCSSources()).attributes()...)
+	return resource.NewWithAttributes(base.SchemaURL(), append(attrs, found.attributes()...)...)
 }

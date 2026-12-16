@@ -346,10 +346,11 @@ func initializationSignature(cfg Config, options initOptions) string {
 	}
 	keyDigest := sha256.Sum256([]byte(apiKey))
 	return fmt.Sprintf(
-		"key=%x|endpoint=%s|workflow=%s|tags=%q|debug=%t|rate=%g|disable=%t|uploads=%s|mask=%s|exporter=%s|signals=%t/%t|doctor=%t",
+		"key=%x|endpoint=%s|workflow=%s|release=%q|tags=%q|debug=%t|rate=%g|disable=%t|uploads=%s|mask=%s|exporter=%s|signals=%t/%t|doctor=%t",
 		keyDigest,
 		endpoint,
 		resolvedWorkflowNameFrom(cfg),
+		resolvedRelease(cfg),
 		strings.Join(cfg.Tags, "\x00"),
 		cfg.Debug,
 		rate,
@@ -588,7 +589,6 @@ func buildResource(ctx context.Context, cfg Config, doctorProbe bool) *resource.
 		attribute.String(attributes.WorkflowName, workflow),
 	}
 	// service.version stays the application's own (OTEL_RESOURCE_ATTRIBUTES).
-	attrs = append(attrs, releaseAttributes(ctx, cfg.Release)...)
 	if doctorProbe {
 		attrs = append(attrs,
 			attribute.Bool("neatlogs.doctor", true),
@@ -614,9 +614,9 @@ func buildResource(ctx context.Context, cfg Config, doctorProbe bool) *resource.
 	// unrelated resource values such as neatlogs.verification.marker survive.
 	merged, err := resource.Merge(base, resource.NewSchemaless(attrs...))
 	if err != nil {
-		return resource.NewSchemaless(attrs...)
+		merged = resource.NewSchemaless(attrs...)
 	}
-	return merged
+	return withVCS(merged, resolvedRelease(cfg), defaultVCSSources())
 }
 
 // defaultWorkflowName derives a workflow name from the source file that called
