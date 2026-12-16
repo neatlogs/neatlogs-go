@@ -151,6 +151,16 @@ delays your agent code.
 | `Mask`         | —                  | Context-aware local transform applied to a cloned, normalized span on the export worker. An error or nil result drops that span; unmasked content is never sent. |
 | `EnableUploads` | `NEATLOGS_UPLOADS_ENABLED` | Opt in to the draft authenticated upload authority for large typed media and individually oversized OTLP spans. Defaults to `false` and requires the normal API key. |
 | `EnableSignalHandlers` | —           | Opt in to SDK-owned SIGINT/SIGTERM shutdown. Defaults to `false`; Neatlogs does not call `signal.Notify` unless enabled. Applies to `Init`, not `NewClient`. |
+| `Release`      | `NEATLOGS_RELEASE` | Deployed version, ideally the full git commit SHA. A full SHA is recorded as the running commit. |
+
+Every trace records which commit of your repository produced it (`vcs.ref.head.revision`,
+`vcs.ref.head.name`, `vcs.repository.url.full`). The SDK takes the first of: `Release` /
+`NEATLOGS_RELEASE` when it is a full commit SHA, `OTEL_RESOURCE_ATTRIBUTES`, your host's or CI's
+commit variable (Vercel, Render, Railway, Heroku, GitHub Actions, GitLab CI, AWS CodeBuild and
+others), the commit `go build` stamps into the binary, then the `.git` folder above the working
+directory. Credentials in repository URLs are never sent. Spans the SDK captures automatically
+also record the file and line of your code that started them. Turn these off with
+`NEATLOGS_VCS_DETECT=false` and `NEATLOGS_CAPTURE_CODE_LOCATION=false`.
 
 `DisableSignalHandlers` remains as a deprecated source-compatibility field.
 Signal handling is now disabled by default; if both signal fields are true,

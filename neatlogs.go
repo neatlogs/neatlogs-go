@@ -84,6 +84,11 @@ type Config struct {
 	// Tags are attached to every span as a resource attribute.
 	Tags []string
 
+	// Release is the deployed version of your application, ideally its full
+	// git commit SHA. Falls back to NEATLOGS_RELEASE. A full SHA is also
+	// recorded as the running commit (vcs.ref.head.revision).
+	Release string
+
 	// Debug enables verbose diagnostics on stderr.
 	Debug bool
 
@@ -513,6 +518,7 @@ func buildSDKRuntime(ctx context.Context, cfg Config, io initOptions) (*sdkRunti
 	lifecycle := newActiveSpanRegistry()
 	tp.RegisterSpanProcessor(lifecycle)
 	tp.RegisterSpanProcessor(&identityProcessor{})
+	tp.RegisterSpanProcessor(newCodeProvenanceProcessor())
 	runtime := newSDKRuntime(tp, lifecycle, resolvedWorkflowNameFrom(cfg), io.delivery, mediaStore, captures)
 	runtime.datasetCaptures = datasetCaptures
 	runtime.datasetCaptureEnabled = !disable && sampleRate == 1
@@ -578,9 +584,11 @@ func buildResource(ctx context.Context, cfg Config, doctorProbe bool) *resource.
 
 	attrs := []attribute.KeyValue{
 		semconv.ServiceName(workflow),
-		semconv.ServiceVersion(Version),
+		attribute.String(attributes.SDKVersion, Version),
 		attribute.String(attributes.WorkflowName, workflow),
 	}
+	// service.version stays the application's own (OTEL_RESOURCE_ATTRIBUTES).
+	attrs = append(attrs, releaseAttributes(ctx, cfg.Release)...)
 	if doctorProbe {
 		attrs = append(attrs,
 			attribute.Bool("neatlogs.doctor", true),
