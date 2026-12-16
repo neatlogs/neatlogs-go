@@ -129,9 +129,12 @@ func (e *normalizingExporter) ExportSpans(ctx context.Context, spans []trace.Rea
 		return newUploadFailure("prepare", contextReason(ctx), contextRetryable(ctx))
 	}
 
+	// After the mask: it may have replaced both.
 	for index := range stubs {
 		stubs[index].Attributes = exportableAttributes(stubs[index].Attributes)
+		stubs[index].Resource = exportableResource(stubs[index].Resource)
 	}
+	confirmSourceFiles(ctx, stubs)
 
 	// Raw typed media is retained out of band. The accepted masked clone carries
 	// only opaque tokens, and this is the first point at which upload authority

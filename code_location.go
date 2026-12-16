@@ -8,16 +8,20 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
 var (
 	goRootSource = filepath.Join(runtime.GOROOT(), "src") + string(filepath.Separator)
 	sourceFiles  sync.Map // runtime.Frame.File to sourceFile
+	checkouts    sync.Map // commit to a folder where it is checked out
+	committed    sync.Map // sourceFile to whether the commit holds it
 	buildInfo    = sync.OnceValue(func() *debug.BuildInfo {
 		info, _ := debug.ReadBuildInfo()
 		return info
@@ -26,7 +30,7 @@ var (
 
 const (
 	codeFilePathKey = "neatlogs.code.file.path"
-	// The commit in which git tracks the file at that path. Absent when not known.
+	// The commit that holds the file at that path. Absent when not known.
 	codeFileRevisionKey = "neatlogs.code.file.revision"
 
 	sdkModulePath         = "github.com/neatlogs/neatlogs-go"
@@ -95,6 +99,7 @@ func repositoryFile(file string) sourceFile {
 	found := sourceFile{path: filepath.ToSlash(relative)}
 	if isTrackedByGit(gitDir, found.path) {
 		found.revision = readLocalGit(root).revision
+		checkouts.LoadOrStore(found.revision, root)
 	}
 	return found
 }
@@ -123,8 +128,62 @@ func moduleFile(pkg, name string, info *debug.BuildInfo) string {
 	return path.Join(strings.TrimPrefix(strings.TrimPrefix(pkg, module), "/"), name)
 }
 
-// exportableAttributes cleans the repository URL and source paths on a span,
-// whoever set them.
+// confirmSourceFiles keeps a file's revision only when it is the exported commit
+// and holds the file.
+func confirmSourceFiles(ctx context.Context, stubs []spanStub) {
+	claims := make([]sourceFile, len(stubs))
+	unknown := map[string][]string{}
+	for index, stub := range stubs {
+		claim := sourceFile{path: attributeText(stub.Attributes, codeFilePathKey), revision: attributeText(stub.Attributes, codeFileRevisionKey)}
+		if claim.path == "" || claim.revision == "" || claim.revision != attributeText(stub.Resource.Attributes(), vcsRevisionKey) {
+			continue
+		}
+		claims[index] = claim
+		if _, known := committed.Load(claim); !known && !slices.Contains(unknown[claim.revision], claim.path) {
+			unknown[claim.revision] = append(unknown[claim.revision], claim.path)
+		}
+	}
+	for revision, paths := range unknown {
+		var held map[string]bool
+		if root, ok := checkouts.Load(revision); ok {
+			held = filesInCommit(ctx, root.(string), revision, paths)
+		}
+		for _, file := range paths {
+			committed.Store(sourceFile{path: file, revision: revision}, held[file])
+		}
+	}
+	for index := range stubs {
+		if held, _ := committed.Load(claims[index]); held != true {
+			stubs[index].Attributes = withoutAttribute(stubs[index].Attributes, codeFileRevisionKey)
+		}
+	}
+}
+
+func attributeText(attrs []attribute.KeyValue, key attribute.Key) string {
+	for _, kv := range attrs {
+		if kv.Key == key {
+			return kv.Value.AsString()
+		}
+	}
+	return ""
+}
+
+func withoutAttribute(attrs []attribute.KeyValue, key attribute.Key) []attribute.KeyValue {
+	return slices.DeleteFunc(slices.Clone(attrs), func(kv attribute.KeyValue) bool { return kv.Key == key })
+}
+
+// exportableResource cleans a resource the same way as a span. A file's revision
+// only means something next to a span's path.
+func exportableResource(base *resource.Resource) *resource.Resource {
+	attrs := withoutAttribute(exportableAttributes(base.Attributes()), codeFileRevisionKey)
+	if slices.Equal(attrs, base.Attributes()) {
+		return base
+	}
+	return resource.NewWithAttributes(base.SchemaURL(), attrs...)
+}
+
+// exportableAttributes cleans the repository URL and source paths on a span or
+// resource, whoever set them.
 func exportableAttributes(attrs []attribute.KeyValue) []attribute.KeyValue {
 	cleaned := make([]attribute.KeyValue, 0, len(attrs))
 	for _, kv := range attrs {

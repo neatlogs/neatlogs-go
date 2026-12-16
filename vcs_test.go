@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
@@ -12,7 +13,11 @@ import (
 	"testing"
 
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/sdk/resource"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+
+	"github.com/neatlogs/neatlogs-go/internal/attributes"
 )
 
 const (
@@ -399,6 +404,104 @@ func TestExportedSourcePathsAreNeverAbsolute(t *testing.T) {
 			if got := exportableAttributes([]attribute.KeyValue{attribute.String(key, raw)}); !slices.Equal(got, expected) {
 				t.Errorf("%s=%q: got %v, want %v", key, raw, got, expected)
 			}
+		}
+	}
+}
+
+// exportedSpan sends one span through the normalizing exporter.
+func exportedSpan(t *testing.T, res *resource.Resource, mask MaskFunc, attrs ...attribute.KeyValue) tracetest.SpanStub {
+	t.Helper()
+	ctx := context.Background()
+	sink := tracetest.NewInMemoryExporter()
+	stub := tracetest.SpanStub{Name: "s", Resource: res, Attributes: attrs}
+	exporter := &normalizingExporter{next: sink, mapper: attributes.Default(), mask: mask}
+	if err := exporter.ExportSpans(ctx, []sdktrace.ReadOnlySpan{stub.Snapshot()}); err != nil {
+		t.Fatal(err)
+	}
+	return sink.GetSpans()[0]
+}
+
+func TestOnlyAFileInTheExportedCommitIsConfirmed(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	t.Setenv("NEATLOGS_VCS_DETECT", "")
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-c", "user.name=t", "-c", "user.email=t@example.com"}, args...)...)
+		cmd.Dir = root
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, output)
+		}
+		return strings.TrimSpace(string(output))
+	}
+	git("init", "-q", "-b", "main")
+	for _, name := range []string{"committed.go", "unanswered.go"} {
+		writeFile(t, filepath.Join(root, name), "package agent\n")
+	}
+	git("add", ".")
+	git("commit", "-q", "-m", root)
+	writeFile(t, filepath.Join(root, "staged.go"), "package agent\n")
+	git("add", "staged.go")
+	commit := git("rev-parse", "HEAD")
+
+	confirmed := func(name, exported string) string {
+		t.Helper()
+		file := repositoryFile(filepath.Join(root, name))
+		if file != (sourceFile{path: name, revision: commit}) {
+			t.Fatalf("%s: %+v", name, file)
+		}
+		span := exportedSpan(t, resource.NewSchemaless(attribute.String(vcsRevisionKey, exported)), nil,
+			attribute.String(codeFilePathKey, file.path), attribute.String(codeFileRevisionKey, file.revision))
+		if got := attributeText(span.Attributes, codeFilePathKey); got != name {
+			t.Fatalf("path = %q, want %q", got, name)
+		}
+		return attributeText(span.Attributes, codeFileRevisionKey)
+	}
+	if got := confirmed("committed.go", commit); got != commit {
+		t.Fatalf("committed file confirmed by %q", got)
+	}
+	// In the index, but not in the commit the trace reports.
+	if got := confirmed("staged.go", commit); got != "" {
+		t.Fatalf("staged file confirmed by %q", got)
+	}
+	// In a commit, but not the one the trace reports.
+	if got := confirmed("committed.go", otherTestSHA); got != "" {
+		t.Fatalf("another commit's file confirmed by %q", got)
+	}
+	t.Setenv("PATH", "")
+	if got := confirmed("unanswered.go", commit); got != "" {
+		t.Fatalf("confirmed by %q without git", got)
+	}
+}
+
+func TestAResourceReplacedByTheMaskIsCleaned(t *testing.T) {
+	unsafe := []attribute.KeyValue{
+		attribute.String(codeFilePathKey, "/srv/secret/route.go"),
+		attribute.String(codeFileRevisionKey, testSHA),
+		attribute.String(vcsRepositoryKey, "https://user:tok_secret@github.com/acme/agent.git"),
+		attribute.String("team", "support"),
+	}
+	want := []attribute.KeyValue{
+		attribute.String(codeFilePathKey, "route.go"),
+		attribute.String("team", "support"),
+		attribute.String(vcsRepositoryKey, "https://github.com/acme/agent"),
+	}
+	mask := func(_ context.Context, data SpanData) (*SpanData, error) {
+		data.Resource = unsafe
+		return &data, nil
+	}
+	for name, span := range map[string]tracetest.SpanStub{
+		"as created":       exportedSpan(t, resource.NewSchemaless(unsafe...), nil),
+		"replaced by mask": exportedSpan(t, resource.NewSchemaless(), mask),
+	} {
+		if got := span.Resource.Attributes(); !slices.Equal(got, want) {
+			t.Errorf("%s: %v", name, got)
 		}
 	}
 }

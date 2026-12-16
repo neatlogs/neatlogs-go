@@ -164,7 +164,8 @@ they belong to the same commit, and never with credentials. `neatlogs.vcs.dirty`
 binary was built from modified files; its absence does not mean the checkout was clean. Spans the SDK captures automatically
 also record the file and line of your code that started them. The path is never absolute: it starts
 at your repository, or at your module when there is no `.git`, and `neatlogs.code.file.revision`
-names the commit in which git tracks the file when that is known. Turn these off with
+is the trace's commit when git confirms that it holds the file; without a `git` binary nothing is
+confirmed. Turn these off with
 `NEATLOGS_VCS_DETECT=false` and `NEATLOGS_CAPTURE_CODE_LOCATION=false`.
 
 `DisableSignalHandlers` remains as a deprecated source-compatibility field.

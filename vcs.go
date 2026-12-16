@@ -2,13 +2,16 @@ package neatlogs
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime/debug"
 	"strings"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/resource"
@@ -35,6 +38,7 @@ const (
 
 	vcsMaxFileBytes  = 1 << 20
 	vcsMaxTextLength = 1024
+	vcsGitTimeout    = 2 * time.Second
 )
 
 var (
@@ -348,6 +352,30 @@ func findGitDir(start string) (string, string) {
 		}
 		current = parent
 	}
+}
+
+// filesInCommit returns which paths the commit itself holds; the index may list
+// others. None when git is missing, slow or refuses.
+func filesInCommit(ctx context.Context, root, revision string, paths []string) map[string]bool {
+	ctx, cancel := context.WithTimeout(ctx, vcsGitTimeout)
+	defer cancel()
+	args := append([]string{"-C", root, "ls-tree", "--full-tree", "--name-only", "-z", revision, "--"}, paths...)
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Env = []string{"GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1"}
+	for _, entry := range os.Environ() {
+		if !strings.HasPrefix(entry, "GIT_") {
+			cmd.Env = append(cmd.Env, entry)
+		}
+	}
+	output, err := cmd.Output()
+	if err != nil {
+		return nil
+	}
+	held := map[string]bool{}
+	for _, file := range strings.Split(string(output), "\x00") {
+		held[file] = true
+	}
+	return held
 }
 
 // isTrackedByGit reports whether the index lists name (index formats 2 and 3).
