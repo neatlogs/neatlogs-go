@@ -151,6 +151,22 @@ delays your agent code.
 | `Mask`         | —                  | Context-aware local transform applied to a cloned, normalized span on the export worker. An error or nil result drops that span; unmasked content is never sent. |
 | `EnableUploads` | `NEATLOGS_UPLOADS_ENABLED` | Opt in to the draft authenticated upload authority for large typed media and individually oversized OTLP spans. Defaults to `false` and requires the normal API key. |
 | `EnableSignalHandlers` | —           | Opt in to SDK-owned SIGINT/SIGTERM shutdown. Defaults to `false`; Neatlogs does not call `signal.Notify` unless enabled. Applies to `Init`, not `NewClient`. |
+| `Release`      | `NEATLOGS_RELEASE` | Deployed version, ideally the full git commit SHA. A full SHA is recorded as the running commit. |
+
+Every trace records which commit of your repository produced it (`vcs.ref.head.revision`,
+`vcs.ref.head.name`, `vcs.repository.url.full`). The SDK takes the first of: `Release` /
+`NEATLOGS_RELEASE` when it is a full commit SHA, `vcs.*` values in `OTEL_RESOURCE_ATTRIBUTES`, the
+commit `go build` stamps into the binary, then your host's commit variable (Vercel, Netlify, Render,
+Railway, Heroku and others). Otherwise no commit is sent: the folder a binary is started from, or
+the CI job it runs in, does not say what it was built from. `go run`, `go test` and images built
+without `.git` carry no stamp, so pass `Release` there. The branch and repository are only sent when
+they belong to the same commit, and never with credentials. `neatlogs.vcs.dirty` is set when the
+binary was built from modified files; its absence does not mean the checkout was clean. Spans the SDK captures automatically
+also record the file and line of your code that started them. The path is never absolute: it starts
+at your repository, or at your module when there is no `.git`, and `neatlogs.code.file.revision`
+is the trace's commit when git confirms that it holds the file; without a `git` binary nothing is
+confirmed. Turn these off with
+`NEATLOGS_VCS_DETECT=false` and `NEATLOGS_CAPTURE_CODE_LOCATION=false`.
 
 `DisableSignalHandlers` remains as a deprecated source-compatibility field.
 Signal handling is now disabled by default; if both signal fields are true,
