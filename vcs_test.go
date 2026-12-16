@@ -3,13 +3,15 @@ package neatlogs
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"testing"
-	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 const (
@@ -22,6 +24,16 @@ func envMap(values map[string]string) vcsEnv {
 }
 
 func noBuildInfo() (*debug.BuildInfo, bool) { return nil, false }
+
+func stampedBuild(sha, modified string) func() (*debug.BuildInfo, bool) {
+	return func() (*debug.BuildInfo, bool) {
+		return &debug.BuildInfo{Settings: []debug.BuildSetting{
+			{Key: "vcs", Value: "git"},
+			{Key: "vcs.revision", Value: sha},
+			{Key: "vcs.modified", Value: modified},
+		}}, true
+	}
+}
 
 func sources(t *testing.T, env map[string]string, cwd string) vcsSources {
 	t.Helper()
@@ -100,7 +112,7 @@ func TestPlatformCommitNeedsItsMarker(t *testing.T) {
 }
 
 func TestGitLabRepositoryNeverComesFromTheTokenURL(t *testing.T) {
-	got := detectVCS("", vcsInfo{}, sources(t, map[string]string{
+	got := detectVCS(testSHA, vcsInfo{}, sources(t, map[string]string{
 		"GITLAB_CI":         "true",
 		"CI_COMMIT_SHA":     testSHA,
 		"CI_REPOSITORY_URL": "https://gitlab-ci-token:secret@gitlab.com/g/agent.git",
@@ -111,56 +123,41 @@ func TestGitLabRepositoryNeverComesFromTheTokenURL(t *testing.T) {
 	}
 }
 
-func TestGitHubPullRequestNamesTheMergeCommitThatRan(t *testing.T) {
-	got := detectVCS("", vcsInfo{}, sources(t, map[string]string{
+func TestLaunchFolderAndCIJobAreNotEvidence(t *testing.T) {
+	dir := t.TempDir()
+	fakeRepo(t, dir, "ref: refs/heads/main\n", map[string]string{"refs/heads/main": testSHA}, "git@github.com:acme/agent.git")
+	src := sources(t, map[string]string{
 		"GITHUB_ACTIONS":    "true",
-		"GITHUB_EVENT_NAME": "pull_request",
 		"GITHUB_SHA":        testSHA,
-		"GITHUB_HEAD_REF":   "fix/retry",
 		"GITHUB_REF_NAME":   "42/merge",
 		"GITHUB_SERVER_URL": "https://github.com",
 		"GITHUB_REPOSITORY": "acme/agent",
-	}, ""))
-	want := vcsInfo{revision: testSHA, source: "github_actions", branch: "42/merge", repository: "https://github.com/acme/agent"}
-	if got != want {
+	}, dir)
+	if got := detectVCS("", vcsInfo{}, src); got != (vcsInfo{}) {
+		t.Fatalf("an unstamped binary was given a commit: %+v", got)
+	}
+
+	src.buildInfo = stampedBuild(otherTestSHA, "false")
+	if got, want := detectVCS("", vcsInfo{}, src), (vcsInfo{revision: otherTestSHA, source: "go_buildinfo"}); got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+
+	// The same commit: its branch and repository belong to the binary too.
+	src.cwd = t.TempDir()
+	src.buildInfo = stampedBuild(testSHA, "false")
+	want := vcsInfo{revision: testSHA, source: "go_buildinfo", branch: "42/merge", repository: "https://github.com/acme/agent"}
+	if got := detectVCS("", vcsInfo{}, src); got != want {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
 }
 
-func TestCheckoutBeatsACIVariableForAnotherCommitAndRepository(t *testing.T) {
-	dir := t.TempDir()
-	fakeRepo(t, dir, "ref: refs/heads/main\n", map[string]string{"refs/heads/main": testSHA}, "git@github.com:fork/agent.git")
-	got := detectVCS("", vcsInfo{}, sources(t, map[string]string{
-		"GITHUB_ACTIONS":    "true",
-		"GITHUB_SHA":        otherTestSHA,
-		"GITHUB_SERVER_URL": "https://github.com",
-		"GITHUB_REPOSITORY": "acme/workflows",
-	}, dir))
-	if got.revision != testSHA || got.source != "git" || got.repository != "https://github.com/fork/agent" {
-		t.Fatalf("got %+v", got)
-	}
-}
-
-func TestPrecedenceReleaseDeclaredBuildInfoCheckoutPlatform(t *testing.T) {
-	dir := t.TempDir()
-	env := map[string]string{"CIRCLECI": "true", "CIRCLE_SHA1": strings.Repeat("b", 40)}
-	src := sources(t, env, dir)
-	if got := detectVCS("", vcsInfo{}, src); got.source != "circleci" {
-		t.Fatalf("source = %q, want circleci", got.source)
+func TestPrecedenceReleaseDeclaredBuildInfoHost(t *testing.T) {
+	src := sources(t, map[string]string{"RENDER": "true", "RENDER_GIT_COMMIT": strings.Repeat("b", 40)}, "")
+	if got := detectVCS("", vcsInfo{}, src); got.source != "render" {
+		t.Fatalf("source = %q, want render", got.source)
 	}
 
-	fakeRepo(t, dir, "ref: refs/heads/main\n", map[string]string{"refs/heads/main": strings.Repeat("a", 40)}, "")
-	if got := detectVCS("", vcsInfo{}, src); got.source != "git" {
-		t.Fatalf("source = %q, want git", got.source)
-	}
-
-	src.buildInfo = func() (*debug.BuildInfo, bool) {
-		return &debug.BuildInfo{Settings: []debug.BuildSetting{
-			{Key: "vcs", Value: "git"},
-			{Key: "vcs.revision", Value: strings.Repeat("d", 40)},
-			{Key: "vcs.modified", Value: "true"},
-		}}, true
-	}
+	src.buildInfo = stampedBuild(strings.Repeat("d", 40), "true")
 	if got := detectVCS("", vcsInfo{}, src); got.source != "go_buildinfo" || !got.dirty {
 		t.Fatalf("build info not used: %+v", got)
 	}
@@ -172,25 +169,58 @@ func TestPrecedenceReleaseDeclaredBuildInfoCheckoutPlatform(t *testing.T) {
 	if got := detectVCS("v2.4.0", declared, src); got.source != "otel" || got.repository != declared.repository {
 		t.Fatalf("declared commit not used: %+v", got)
 	}
-	// The declared repository belongs to another commit than the release.
-	if got := detectVCS(testSHA, declared, src); got.revision != testSHA || got.source != "release" || got.repository != "" {
-		t.Fatalf("explicit release not preferred: %+v", got)
+	// The declared repository belongs to another commit than the release, or to none.
+	for _, revision := range []string{declared.revision, "", testSHA[:7]} {
+		declared.revision = revision
+		if got, want := detectVCS(testSHA, declared, src), (vcsInfo{revision: testSHA, source: "release"}); got != want {
+			t.Fatalf("declared %q: got %+v, want %+v", revision, got, want)
+		}
 	}
 }
 
 func TestExportedRepositoryNeverKeepsCredentials(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("NEATLOGS_DISABLE_EXPORT", "")
 	t.Setenv("NEATLOGS_VCS_DETECT", "false")
 	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "vcs.repository.url.full=https://user:tok_secret@github.com/acme/agent.git,team=support")
-	for _, release := range []string{"", testSHA} {
-		attrs := map[string]string{}
-		for _, kv := range buildResource(context.Background(), Config{WorkflowName: "vcs", Release: release}, false).Attributes() {
-			if strings.Contains(kv.Value.Emit(), "tok_secret") {
-				t.Fatalf("release %q: %s = %q", release, kv.Key, kv.Value.Emit())
-			}
-			attrs[string(kv.Key)] = kv.Value.Emit()
+	// Declared without a commit, so it is not known to be the release's repository.
+	for release, repository := range map[string]string{"": "https://github.com/acme/agent", testSHA: ""} {
+		sink := tracetest.NewInMemoryExporter()
+		runtime, _, _, err := buildSDKRuntime(ctx, Config{WorkflowName: "vcs", Release: release}, initOptions{exporter: sink})
+		if err != nil {
+			t.Fatal(err)
 		}
-		if attrs[vcsRepositoryKey] != "https://github.com/acme/agent" || attrs["team"] != "support" {
-			t.Fatalf("release %q: %v", release, attrs)
+		_, span := runtime.provider.Tracer("app").Start(ctx, "s")
+		span.End()
+		if err := runtime.provider.ForceFlush(ctx); err != nil {
+			t.Fatal(err)
+		}
+		spans := sink.GetSpans()
+		if len(spans) == 0 {
+			t.Fatal("nothing was exported")
+		}
+		for _, span := range spans {
+			attrs := map[string]string{}
+			for _, kv := range span.Resource.Attributes() {
+				attrs[string(kv.Key)] = kv.Value.Emit()
+			}
+			if attrs[vcsRepositoryKey] != repository || attrs[vcsRevisionKey] != release || attrs["team"] != "support" {
+				t.Fatalf("release %q: %v", release, attrs)
+			}
+		}
+		_ = runtime.provider.Shutdown(ctx)
+	}
+}
+
+func TestRepositoryURLOnASpanIsCleaned(t *testing.T) {
+	step := attribute.Int("step", 1)
+	for raw, want := range map[string][]attribute.KeyValue{
+		"https://user:tok_secret@github.com/acme/agent.git": {step, attribute.String(vcsRepositoryKey, "https://github.com/acme/agent")},
+		"/srv/repos/agent": {step},
+	} {
+		got := withoutRepositoryCredentials([]attribute.KeyValue{step, attribute.String(vcsRepositoryKey, raw)})
+		if !slices.Equal(got, want) {
+			t.Errorf("%q: got %v, want %v", raw, got, want)
 		}
 	}
 }
@@ -213,9 +243,10 @@ func TestChangedReleaseIsNotIgnoredByARunningProvider(t *testing.T) {
 }
 
 func TestAutoDetectionCanBeTurnedOff(t *testing.T) {
-	dir := t.TempDir()
-	fakeRepo(t, dir, "ref: refs/heads/main\n", map[string]string{"refs/heads/main": strings.Repeat("a", 40)}, "")
-	src := sources(t, map[string]string{"NEATLOGS_VCS_DETECT": "false"}, dir)
+	src := sources(t, map[string]string{
+		"NEATLOGS_VCS_DETECT": "false", "RENDER": "true", "RENDER_GIT_COMMIT": strings.Repeat("a", 40),
+	}, "")
+	src.buildInfo = stampedBuild(strings.Repeat("d", 40), "false")
 	if got := detectVCS("", vcsInfo{}, src); got.revision != "" {
 		t.Fatalf("detected while disabled: %+v", got)
 	}
@@ -232,7 +263,7 @@ func TestGitFilesAreReadWithoutAGitBinary(t *testing.T) {
 	if err := os.MkdirAll(nested, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	got := detectVCS("", vcsInfo{}, sources(t, map[string]string{}, nested))
+	got := readLocalGit(nested)
 	if got.revision != testSHA || got.branch != "main" || got.repository != "https://github.com/acme/agent" {
 		t.Fatalf("got %+v", got)
 	}
@@ -266,46 +297,6 @@ func TestRepositoryIsOnlyBorrowedFromACheckoutAtTheSameCommit(t *testing.T) {
 	}
 	if got := detectVCS(otherTestSHA, vcsInfo{}, src); got.repository != "" {
 		t.Fatalf("borrowed from another commit: %+v", got)
-	}
-}
-
-func TestDirtyCheckSeesUncommittedChanges(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not installed")
-	}
-	dir := t.TempDir()
-	git := func(args ...string) {
-		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com",
-			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.com")
-		if output, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, output)
-		}
-	}
-	git("init", "-q", "-b", "main")
-	writeFile(t, filepath.Join(dir, "agent.go"), "package agent\n")
-	git("add", "agent.go")
-	git("commit", "-q", "-m", "init")
-	writeFile(t, filepath.Join(dir, "agent.go"), "package agent // edited\n")
-
-	found := detectVCS("", vcsInfo{}, sources(t, map[string]string{}, dir))
-	deadline := time.Now().Add(5 * time.Second)
-	for !vcsKnownDirty(found.revision) {
-		if time.Now().After(deadline) {
-			t.Fatal("uncommitted change not seen")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-
-	// Untracked files and later edits are not checked, so nothing is reported.
-	git("checkout", "-q", "agent.go")
-	writeFile(t, filepath.Join(dir, "untracked.go"), "package agent\n")
-	detectVCS("", vcsInfo{}, sources(t, map[string]string{}, dir))
-	time.Sleep(500 * time.Millisecond)
-	if vcsKnownDirty(found.revision) {
-		t.Fatal("clean files reported as changed")
 	}
 }
 

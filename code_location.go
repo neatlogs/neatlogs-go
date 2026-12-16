@@ -118,7 +118,7 @@ func codeLocationCaptureEnabled() bool {
 }
 
 // codeProvenanceProcessor records where application code started each
-// auto-captured span, and whether the running checkout had uncommitted changes.
+// auto-captured span.
 type codeProvenanceProcessor struct {
 	captureCallSite bool
 }
@@ -128,11 +128,7 @@ func newCodeProvenanceProcessor() *codeProvenanceProcessor {
 }
 
 func (p *codeProvenanceProcessor) OnStart(_ context.Context, s sdktrace.ReadWriteSpan) {
-	if s.Name() == completionMarkerName {
-		return
-	}
-	applyVCSDirty(s)
-	if !p.captureCallSite {
+	if !p.captureCallSite || s.Name() == completionMarkerName {
 		return
 	}
 	for _, kv := range s.Attributes() {
@@ -143,13 +139,6 @@ func (p *codeProvenanceProcessor) OnStart(_ context.Context, s sdktrace.ReadWrit
 	}
 	if site := applicationCallSite(); len(site) > 0 {
 		s.SetAttributes(site...)
-	}
-}
-
-func applyVCSDirty(s sdktrace.ReadWriteSpan) {
-	revision, ok := s.Resource().Set().Value(vcsRevisionKey)
-	if ok && vcsKnownDirty(revision.AsString()) {
-		s.SetAttributes(attribute.Bool(vcsDirtyKey, true))
 	}
 }
 

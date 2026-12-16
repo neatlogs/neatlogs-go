@@ -462,10 +462,11 @@ func buildSDKRuntime(ctx context.Context, cfg Config, io initOptions) (*sdkRunti
 		}
 	}
 	datasetCaptures := newDatasetCaptureRegistry()
+	spanResource := buildResource(ctx, cfg, io.doctorProbe)
 	var tpOpts []sdktrace.TracerProviderOption
 	tpOpts = append(
 		tpOpts,
-		sdktrace.WithResource(buildResource(ctx, cfg, io.doctorProbe)),
+		sdktrace.WithResource(spanResource),
 		sdktrace.WithSampler(datasetCaptureSampler{base: sdktrace.ParentBased(sdktrace.TraceIDRatioBased(sampleRate)), registry: datasetCaptures}),
 	)
 
@@ -500,7 +501,8 @@ func buildSDKRuntime(ctx context.Context, cfg Config, io initOptions) (*sdkRunti
 		queue := newDeliveryQueue(defaultMaxQueueSize, delivery)
 		batchProcessor := sdktrace.NewBatchSpanProcessor(
 			&normalizingExporter{
-				next: byteLimited, mapper: attributes.Default(), mask: cfg.Mask,
+				resource: spanResource,
+				next:     byteLimited, mapper: attributes.Default(), mask: cfg.Mask,
 				delivery: delivery, uploads: uploads, captures: captures, release: queue.release, datasetCaptures: datasetCaptures,
 				emitCompletionMarkers: true,
 			},
