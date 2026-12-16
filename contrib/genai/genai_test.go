@@ -1370,3 +1370,97 @@ func assertBoolAttribute(t *testing.T, values []attribute.KeyValue, key string, 
 		t.Fatalf("attribute %s = %v, %v; want %v", key, value.AsBool(), ok, want)
 	}
 }
+
+// A conversation whose input history exceeds the raised 10k attribute budget
+// must not evict the authoritative response and usage attributes written at
+// span end. Reproduces neatlogs-go#22's follow-up case: input messages are
+// written first, so without an input budget they consume the whole span
+// budget and the token counts silently disappear.
+func TestInputMessageBudgetPreservesResponseAndUsage(t *testing.T) {
+	limits := sdktrace.NewSpanLimits()
+	limits.AttributeCountLimit = 10_000 // matches defaultMaxSpanAttributes in the root module
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(
+		sdktrace.WithRawSpanLimits(limits),
+		sdktrace.WithSpanProcessor(recorder),
+	)
+	_, span := provider.Tracer("input-budget-test").Start(context.Background(), "input-budget")
+
+	const messages = 6000 // 2 attrs each: 12000 input attrs alone, over the 10k budget
+	contents := make([]*google.Content, 0, messages)
+	for index := 0; index < messages; index++ {
+		contents = append(contents, &google.Content{Role: "user",
+			Parts: []*google.Part{{Text: fmt.Sprintf("history message %d", index)}}})
+	}
+	setInputMessages(span, contents, nil)
+	finalizeResponse(span, &google.GenerateContentResponse{
+		ResponseID: "response-kept",
+		Candidates: []*google.Candidate{{Index: 0, FinishReason: google.FinishReasonStop,
+			Content: &google.Content{Parts: []*google.Part{{Text: "authoritative output"}}}}},
+		UsageMetadata: &google.GenerateContentResponseUsageMetadata{
+			PromptTokenCount: 11, CandidatesTokenCount: 7, TotalTokenCount: 18,
+		},
+	})
+	span.End()
+
+	ended := recorder.Ended()
+	if len(ended) != 1 {
+		t.Fatalf("ended spans = %d, want 1", len(ended))
+	}
+	got := ended[0]
+	assertStringAttribute(t, got.Attributes(), attrs.LLMOutputMessagePrefix+"0.content", "authoritative output")
+	assertStringAttribute(t, got.Attributes(), attrs.LLMResponseID, "response-kept")
+	assertIntAttribute(t, got.Attributes(), attrs.LLMTokenPrompt, 11)
+	assertIntAttribute(t, got.Attributes(), attrs.LLMTokenCompletion, 7)
+	assertIntAttribute(t, got.Attributes(), attrs.LLMTokenTotal, 18)
+	kept := tailKept(t, got.Attributes())
+	assertIntAttribute(t, got.Attributes(), llmInputMessagesTruncatedAttr, messages-kept)
+	// The most recent message (the current prompt) must always survive.
+	assertStringAttribute(t, got.Attributes(), attrs.LLMInputMessagePrefix+fmt.Sprintf("%d.content", kept-1), fmt.Sprintf("history message %d", messages-1))
+	if got.DroppedAttributes() != 0 {
+		t.Fatalf("DroppedAttributes = %d, want 0: authoritative attributes must fit the raised budget", got.DroppedAttributes())
+	}
+}
+
+// Short conversations keep every message and record no truncation.
+func TestInputMessageBudgetKeepsShortConversationsWhole(t *testing.T) {
+	limits := sdktrace.NewSpanLimits()
+	limits.AttributeCountLimit = 10_000 // matches defaultMaxSpanAttributes in the root module
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(
+		sdktrace.WithRawSpanLimits(limits),
+		sdktrace.WithSpanProcessor(recorder),
+	)
+	_, span := provider.Tracer("input-budget-short").Start(context.Background(), "input-budget-short")
+
+	contents := []*google.Content{
+		{Role: "user", Parts: []*google.Part{{Text: "first"}}},
+		{Role: "model", Parts: []*google.Part{{Text: "second"}}},
+		{Role: "user", Parts: []*google.Part{{Text: "third"}}},
+	}
+	setInputMessages(span, contents, nil)
+	span.End()
+
+	ended := recorder.Ended()
+	if len(ended) != 1 {
+		t.Fatalf("ended spans = %d, want 1", len(ended))
+	}
+	got := ended[0]
+	assertStringAttribute(t, got.Attributes(), attrs.LLMInputMessagePrefix+"0.content", "first")
+	assertStringAttribute(t, got.Attributes(), attrs.LLMInputMessagePrefix+"2.content", "third")
+	if _, ok := findAttribute(got.Attributes(), llmInputMessagesTruncatedAttr); ok {
+		t.Fatal("short conversation must not record truncated input messages")
+	}
+}
+
+func tailKept(t *testing.T, values []attribute.KeyValue) int {
+	t.Helper()
+	kept := 0
+	for {
+		if _, ok := findAttribute(values, attrs.LLMInputMessagePrefix+fmt.Sprintf("%d.content", kept)); ok {
+			kept++
+			continue
+		}
+		return kept
+	}
+}

@@ -264,10 +264,8 @@ func setInputMessages(span trace.Span, contents []*genai.Content, config *genai.
 		setContentMedia(span, fmt.Sprintf("%s%d", attrs.LLMInputMessagePrefix, idx), config.SystemInstruction, "input")
 		idx++
 	}
-	for _, c := range contents {
-		if c == nil {
-			continue
-		}
+	kept, truncated := tailWithinInputBudget(contents)
+	for _, c := range kept {
 		role := c.Role
 		if role == "" {
 			role = "user"
@@ -279,6 +277,63 @@ func setInputMessages(span trace.Span, contents []*genai.Content, config *genai.
 		setContentMedia(span, fmt.Sprintf("%s%d", attrs.LLMInputMessagePrefix, idx), c, "input")
 		idx++
 	}
+	if truncated > 0 {
+		span.SetAttributes(attribute.Int(llmInputMessagesTruncatedAttr, truncated))
+	}
+}
+
+// tailWithinInputBudget selects the most recent non-nil messages whose
+// combined attribute cost fits maxInputMessageAttributes. Truncation always
+// drops the oldest history as one contiguous prefix so the current prompt and
+// the most recent context always survive, and reports how many messages were
+// omitted. Nil entries are skipped exactly as before and are not counted.
+func tailWithinInputBudget(contents []*genai.Content) (kept []*genai.Content, truncated int) {
+	budget := maxInputMessageAttributes
+	start := len(contents)
+	for i := len(contents) - 1; i >= 0; i-- {
+		c := contents[i]
+		if c == nil {
+			continue
+		}
+		cost := inputMessageBaseAttributes + mediaReferenceAttributes*inputMediaReferenceCount(c)
+		if cost > budget {
+			break
+		}
+		budget -= cost
+		start = i
+	}
+	for i, c := range contents {
+		if c == nil {
+			continue
+		}
+		if i < start {
+			truncated++
+			continue
+		}
+		kept = append(kept, c)
+	}
+	return kept, truncated
+}
+
+// inputMediaReferenceCount mirrors the dedupe-and-cap behaviour of
+// setContentMedia so a message's budget cost matches what the write side can
+// emit, without staging any upload.
+func inputMediaReferenceCount(c *genai.Content) int {
+	count := 0
+	seen := make(map[string]struct{})
+	for _, part := range c.Parts {
+		for _, media := range partMedia(part, "input") {
+			if count >= maxCapturedMediaReferences {
+				return count
+			}
+			if _, exists := seen[media.key()]; exists {
+				continue
+			}
+			seen[media.key()] = struct{}{}
+			count++
+		}
+	}
+	return count
 }
 
 func setInvocationParams(span trace.Span, config *genai.GenerateContentConfig) {
@@ -318,7 +373,27 @@ func setInvocationParams(span trace.Span, config *genai.GenerateContentConfig) {
 const (
 	maxCapturedToolDefinitions = 8
 	maxCapturedMediaReferences = 8
+	// maxInputMessageAttributes bounds how many span attributes the input
+	// history may consume. Input messages are written at span start, while the
+	// authoritative response, finish-reason and usage attributes are only
+	// known at span end; without a bound, a very long history exhausts the
+	// raised span budget (defaultMaxSpanAttributes in the root module) and the
+	// end attributes are silently dropped. 6000 leaves comfortable headroom
+	// for the output side under the 10k default; explicit tighter OTel limits
+	// remain the caller's own override.
+	maxInputMessageAttributes = 6000
+	// inputMessageBaseAttributes is the attribute cost of one text message
+	// (role + content). Each captured media reference is charged
+	// mediaReferenceAttributes, an over-estimate of setMediaAttributes, so the
+	// budget never under-reserves.
+	inputMessageBaseAttributes = 2
+	mediaReferenceAttributes   = 10
 )
+
+// llmInputMessagesTruncatedAttr counts omitted oldest input messages. Local to
+// this published module because contrib modules build against the latest
+// released root; move to internal/attributes once a root release carries it.
+const llmInputMessagesTruncatedAttr = "neatlogs.llm.input_messages_truncated_count"
 
 type capturedToolDefinition struct {
 	toolType          string
