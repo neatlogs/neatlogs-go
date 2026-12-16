@@ -130,7 +130,7 @@ func (e *normalizingExporter) ExportSpans(ctx context.Context, spans []trace.Rea
 	}
 
 	for index := range stubs {
-		stubs[index].Attributes = withoutRepositoryCredentials(stubs[index].Attributes)
+		stubs[index].Attributes = exportableAttributes(stubs[index].Attributes)
 	}
 
 	// Raw typed media is retained out of band. The accepted masked clone carries

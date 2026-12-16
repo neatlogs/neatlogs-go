@@ -2,6 +2,7 @@ package neatlogs
 
 import (
 	"context"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -218,7 +219,7 @@ func TestRepositoryURLOnASpanIsCleaned(t *testing.T) {
 		"https://user:tok_secret@github.com/acme/agent.git": {step, attribute.String(vcsRepositoryKey, "https://github.com/acme/agent")},
 		"/srv/repos/agent": {step},
 	} {
-		got := withoutRepositoryCredentials([]attribute.KeyValue{step, attribute.String(vcsRepositoryKey, raw)})
+		got := exportableAttributes([]attribute.KeyValue{step, attribute.String(vcsRepositoryKey, raw)})
 		if !slices.Equal(got, want) {
 			t.Errorf("%q: got %v, want %v", raw, got, want)
 		}
@@ -320,6 +321,84 @@ func TestApplicationFrames(t *testing.T) {
 	for _, c := range cases {
 		if got := isApplicationFrame(c.frame); got != c.want {
 			t.Errorf("isApplicationFrame(%s @ %s) = %v, want %v", c.frame.Function, c.frame.File, got, c.want)
+		}
+	}
+}
+
+func writeIndex(t *testing.T, gitDir string, names ...string) {
+	t.Helper()
+	index := binary.BigEndian.AppendUint32([]byte("DIRC"), 2)
+	index = binary.BigEndian.AppendUint32(index, uint32(len(names)))
+	for _, name := range names {
+		entry := binary.BigEndian.AppendUint16(make([]byte, 60), uint16(len(name)))
+		entry = append(entry, name...)
+		index = append(index, append(entry, make([]byte, 8-len(entry)%8)...)...)
+	}
+	writeFile(t, filepath.Join(gitDir, "index"), string(index)+strings.Repeat("\x00", 20))
+}
+
+func TestSourceFileInARepositoryNamesTheCommitThatTracksIt(t *testing.T) {
+	t.Setenv("NEATLOGS_VCS_DETECT", "")
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeIndex(t, fakeRepo(t, root, testSHA+"\n", nil, ""), "services/dm/route.go")
+	tracked, generated := filepath.Join(root, "services", "dm", "route.go"), filepath.Join(root, "services", "dm", "gen.go")
+	writeFile(t, tracked, "package dm\n")
+	writeFile(t, generated, "package dm\n")
+
+	if got, want := repositoryFile(tracked), (sourceFile{"services/dm/route.go", testSHA}); got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	if got, want := repositoryFile(generated), (sourceFile{path: "services/dm/gen.go"}); got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	for _, file := range []string{"/build/agent/dm/route.go", "github.com/acme/agent/dm/route.go"} {
+		if got := repositoryFile(file); got != (sourceFile{}) {
+			t.Fatalf("%s: %+v", file, got)
+		}
+	}
+	t.Setenv("NEATLOGS_VCS_DETECT", "false")
+	if got := repositoryFile(tracked); got != (sourceFile{}) {
+		t.Fatalf("read while disabled: %+v", got)
+	}
+}
+
+func TestSourceFileWithoutARepositoryStartsAtTheModule(t *testing.T) {
+	info := &debug.BuildInfo{
+		Path: "github.com/acme/agent/cmd/server",
+		Main: debug.Module{Path: "github.com/acme/agent"},
+		Deps: []*debug.Module{{Path: "github.com/acme"}, {Path: "gopkg.in/acme.v2"}},
+	}
+	for pkg, want := range map[string]string{
+		"github.com/acme/agent/internal/dm": "internal/dm/route.go",
+		"github.com/acme/agent":             "route.go",
+		"main":                              "cmd/server/route.go",
+		"gopkg.in/acme%2ev2/dm":             "dm/route.go",
+		"example.com/elsewhere/dm":          "example.com/elsewhere/dm/route.go",
+	} {
+		if got := moduleFile(pkg, "route.go", info); got != want {
+			t.Errorf("%s: got %q, want %q", pkg, got, want)
+		}
+	}
+	if got := moduleFile("main", "main.go", nil); got != "main.go" {
+		t.Errorf("no build information: %q", got)
+	}
+}
+
+func TestExportedSourcePathsAreNeverAbsolute(t *testing.T) {
+	for raw, want := range map[string]string{
+		"dm/route.go": "dm/route.go", "/srv/secret/route.go": "route.go", "../route.go": "", `C:\srv\route.go`: "", "~/route.go": "",
+	} {
+		for _, key := range []string{codeFilePathKey, "code.file.path", "code.filepath"} {
+			var expected []attribute.KeyValue
+			if want != "" {
+				expected = append(expected, attribute.String(key, want))
+			}
+			if got := exportableAttributes([]attribute.KeyValue{attribute.String(key, raw)}); !slices.Equal(got, expected) {
+				t.Errorf("%s=%q: got %v, want %v", key, raw, got, expected)
+			}
 		}
 	}
 }

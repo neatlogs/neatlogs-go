@@ -162,7 +162,9 @@ the CI job it runs in, does not say what it was built from. `go run`, `go test` 
 without `.git` carry no stamp, so pass `Release` there. The branch and repository are only sent when
 they belong to the same commit, and never with credentials. `neatlogs.vcs.dirty` is set when the
 binary was built from modified files; its absence does not mean the checkout was clean. Spans the SDK captures automatically
-also record the file and line of your code that started them. Turn these off with
+also record the file and line of your code that started them. The path is never absolute: it starts
+at your repository, or at your module when there is no `.git`, and `neatlogs.code.file.revision`
+names the commit in which git tracks the file when that is known. Turn these off with
 `NEATLOGS_VCS_DETECT=false` and `NEATLOGS_CAPTURE_CODE_LOCATION=false`.
 
 `DisableSignalHandlers` remains as a deprecated source-compatibility field.

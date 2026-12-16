@@ -2,21 +2,33 @@ package neatlogs
 
 import (
 	"context"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
+	"sync"
 
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
 var (
-	codeLocationHome, _ = os.UserHomeDir()
-	goRootSource        = filepath.Join(runtime.GOROOT(), "src") + string(filepath.Separator)
+	goRootSource = filepath.Join(runtime.GOROOT(), "src") + string(filepath.Separator)
+	sourceFiles  sync.Map // runtime.Frame.File to sourceFile
+	buildInfo    = sync.OnceValue(func() *debug.BuildInfo {
+		info, _ := debug.ReadBuildInfo()
+		return info
+	})
 )
 
 const (
+	codeFilePathKey = "neatlogs.code.file.path"
+	// The commit in which git tracks the file at that path. Absent when not known.
+	codeFileRevisionKey = "neatlogs.code.file.revision"
+
 	sdkModulePath         = "github.com/neatlogs/neatlogs-go"
 	maxCallSiteFrames     = 64
 	codeLocationEnvToggle = "NEATLOGS_CAPTURE_CODE_LOCATION"
@@ -46,19 +58,126 @@ func splitFunction(function string) (string, string) {
 	return function[:index], function[index+1:]
 }
 
+type sourceFile struct{ path, revision string }
+
+// locateSourceFile returns where a frame's file is in its repository, never its
+// absolute path. Without a repository the path starts at the module's folder,
+// and nothing confirms it.
+func locateSourceFile(frame runtime.Frame) sourceFile {
+	if known, ok := sourceFiles.Load(frame.File); ok {
+		return known.(sourceFile)
+	}
+	file := repositoryFile(frame.File)
+	if file.path == "" {
+		pkg, _ := splitFunction(frame.Function)
+		file.path = moduleFile(pkg, path.Base(filepath.ToSlash(frame.File)), buildInfo())
+	}
+	sourceFiles.Store(frame.File, file)
+	return file
+}
+
+func repositoryFile(file string) sourceFile {
+	if !filepath.IsAbs(file) || !vcsDetectionEnabled(os.Getenv) {
+		return sourceFile{}
+	}
+	resolved, err := filepath.EvalSymlinks(file)
+	if err != nil {
+		return sourceFile{} // built on another machine
+	}
+	root, gitDir := findGitDir(filepath.Dir(resolved))
+	if gitDir == "" {
+		return sourceFile{}
+	}
+	relative, err := filepath.Rel(root, resolved)
+	if err != nil {
+		return sourceFile{}
+	}
+	found := sourceFile{path: filepath.ToSlash(relative)}
+	if isTrackedByGit(gitDir, found.path) {
+		found.revision = readLocalGit(root).revision
+	}
+	return found
+}
+
+// moduleFile places a file of package pkg inside the module that holds it.
+func moduleFile(pkg, name string, info *debug.BuildInfo) string {
+	if unescaped, err := url.PathUnescape(pkg); err == nil {
+		pkg = unescaped
+	}
+	if info == nil {
+		info = &debug.BuildInfo{}
+	}
+	if pkg == "main" {
+		pkg = info.Path
+		if pkg == "" || pkg == "command-line-arguments" {
+			return name
+		}
+	}
+	module := ""
+	for _, candidate := range append([]*debug.Module{&info.Main}, info.Deps...) {
+		inside := pkg == candidate.Path || strings.HasPrefix(pkg, candidate.Path+"/")
+		if candidate.Path != "" && inside && len(candidate.Path) > len(module) {
+			module = candidate.Path
+		}
+	}
+	return path.Join(strings.TrimPrefix(strings.TrimPrefix(pkg, module), "/"), name)
+}
+
+// exportableAttributes cleans the repository URL and source paths on a span,
+// whoever set them.
+func exportableAttributes(attrs []attribute.KeyValue) []attribute.KeyValue {
+	cleaned := make([]attribute.KeyValue, 0, len(attrs))
+	for _, kv := range attrs {
+		switch kv.Key {
+		case vcsRepositoryKey:
+			repository := normalizeRepositoryURL(kv.Value.Emit())
+			if repository == "" {
+				continue
+			}
+			kv.Value = attribute.StringValue(repository)
+		case codeFilePathKey, "code.file.path", "code.filepath":
+			file := exportableSourcePath(kv.Value.Emit())
+			if file == "" {
+				continue
+			}
+			kv.Value = attribute.StringValue(file)
+		}
+		cleaned = append(cleaned, kv)
+	}
+	return cleaned
+}
+
+func exportableSourcePath(file string) string {
+	slashed := strings.ReplaceAll(file, `\`, "/")
+	if filepath.IsAbs(file) {
+		if found := repositoryFile(file); found.path != "" {
+			return found.path
+		}
+		return path.Base(slashed)
+	}
+	drive := len(slashed) > 1 && slashed[1] == ':'
+	if drive || strings.HasPrefix(slashed, "/") || strings.HasPrefix(slashed, "~") || strings.HasPrefix(slashed, "file:") {
+		return ""
+	}
+	for _, part := range strings.Split(slashed, "/") {
+		if part == ".." {
+			return ""
+		}
+	}
+	return slashed
+}
+
 func frameCodeLocation(frame runtime.Frame) []attribute.KeyValue {
 	if frame.File == "" || frame.Line <= 0 {
 		return nil
 	}
-	file := frame.File
-	if codeLocationHome != "" {
-		if rel, err := filepath.Rel(codeLocationHome, file); err == nil && filepath.IsLocal(rel) {
-			file = rel
-		}
-	}
+	file := locateSourceFile(frame)
 	location := []attribute.KeyValue{
-		attribute.String("neatlogs.code.file.path", filepath.ToSlash(file)),
+		attribute.String(codeFilePathKey, file.path),
 		attribute.Int("neatlogs.code.line.number", frame.Line),
+	}
+	if file.revision != "" {
+		location = append(location, attribute.String(codeFileRevisionKey, file.revision))
 	}
 	if pkg, symbol := splitFunction(frame.Function); pkg != "" {
 		location = append(location,
@@ -133,7 +252,7 @@ func (p *codeProvenanceProcessor) OnStart(_ context.Context, s sdktrace.ReadWrit
 	}
 	for _, kv := range s.Attributes() {
 		switch kv.Key {
-		case "neatlogs.code.file.path", "code.file.path", "code.filepath":
+		case codeFilePathKey, "code.file.path", "code.filepath":
 			return
 		}
 	}

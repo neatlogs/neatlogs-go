@@ -100,9 +100,13 @@ func startTypedSpan(
 	startAttributes := append([]attribute.KeyValue{attribute.String(attrs.SpanKind, kind)}, attributes...)
 	// Keep the kind and caller attributes first so inferred fields use only spare slots.
 	for _, inferred := range manualSpanCodeLocation() {
-		otelKey := attribute.Key(strings.TrimPrefix(string(inferred.Key), "neatlogs."))
+		key := inferred.Key
+		if key == codeFileRevisionKey {
+			key = codeFilePathKey // it only confirms the inferred path
+		}
+		otelKey := attribute.Key(strings.TrimPrefix(string(key), "neatlogs."))
 		if !slices.ContainsFunc(attributes, func(explicit attribute.KeyValue) bool {
-			return explicit.Key == inferred.Key || explicit.Key == otelKey
+			return explicit.Key == key || explicit.Key == otelKey
 		}) {
 			startAttributes = append(startAttributes, inferred)
 		}

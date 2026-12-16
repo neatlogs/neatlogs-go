@@ -1,6 +1,8 @@
 package neatlogs
 
 import (
+	"bytes"
+	"encoding/binary"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -117,21 +119,6 @@ func normalizeRepositoryURL(raw string) string {
 		}
 	}
 	return "https://" + strings.ToLower(host) + "/" + path
-}
-
-// withoutRepositoryCredentials cleans a repository URL the application set on a span.
-func withoutRepositoryCredentials(attrs []attribute.KeyValue) []attribute.KeyValue {
-	for i, kv := range attrs {
-		if kv.Key != vcsRepositoryKey {
-			continue
-		}
-		cleaned := append([]attribute.KeyValue{}, attrs[:i]...)
-		if repository := normalizeRepositoryURL(kv.Value.Emit()); repository != "" {
-			cleaned = append(cleaned, attribute.String(vcsRepositoryKey, repository))
-		}
-		return append(cleaned, attrs[i+1:]...)
-	}
-	return attrs
 }
 
 type vcsEnv func(string) string
@@ -333,32 +320,59 @@ func vcsFromBuildInfo(read func() (*debug.BuildInfo, bool)) vcsInfo {
 	return vcsInfo{revision: sha, source: "go_buildinfo", dirty: settings["vcs.modified"] == "true"}
 }
 
-func findGitDir(start string) string {
+// findGitDir returns the work tree root and git dir of the repository holding start.
+func findGitDir(start string) (string, string) {
 	current, err := filepath.Abs(start)
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	for {
 		candidate := filepath.Join(current, ".git")
 		if info, err := os.Stat(candidate); err == nil {
 			if info.IsDir() {
-				return candidate
+				return current, candidate
 			}
 			content, _ := readSmallFile(candidate)
 			if !strings.HasPrefix(content, "gitdir:") {
-				return ""
+				return "", ""
 			}
 			target := strings.TrimSpace(strings.TrimPrefix(content, "gitdir:"))
 			if !filepath.IsAbs(target) {
 				target = filepath.Join(current, target)
 			}
-			return filepath.Clean(target)
+			return current, filepath.Clean(target)
 		}
 		parent := filepath.Dir(current)
 		if parent == current {
-			return ""
+			return "", ""
 		}
 		current = parent
+	}
+}
+
+// isTrackedByGit reports whether the index lists name (index formats 2 and 3).
+func isTrackedByGit(gitDir, name string) bool {
+	index, err := os.ReadFile(filepath.Join(gitDir, "index"))
+	if err != nil || len(index) < 12 || string(index[:4]) != "DIRC" {
+		return false
+	}
+	if version := binary.BigEndian.Uint32(index[4:]); version != 2 && version != 3 {
+		return false
+	}
+	entry := append([]byte(name), 0)
+	length := uint16(min(len(name), 0xfff))
+	for start := 12; ; start++ {
+		offset := bytes.Index(index[start:], entry)
+		if offset < 0 {
+			return false
+		}
+		start += offset
+		// The 16-bit flags before a name end with its length; format 3 may add 16 more.
+		for _, back := range []int{2, 4} {
+			if binary.BigEndian.Uint16(index[start-back:])&0xfff == length {
+				return true
+			}
+		}
 	}
 }
 
@@ -413,7 +427,7 @@ func gitOriginURL(commonDir string) string {
 
 // readLocalGit reads HEAD, branch and origin from .git files; no git binary needed.
 func readLocalGit(start string) vcsInfo {
-	gitDir := findGitDir(start)
+	_, gitDir := findGitDir(start)
 	if gitDir == "" {
 		return vcsInfo{}
 	}
