@@ -9,6 +9,7 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
+	"go.opentelemetry.io/otel/sdk/resource"
 	"go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	oteltrace "go.opentelemetry.io/otel/trace"
@@ -28,7 +29,10 @@ import (
 // This makes spans created through Neatlogs wrappers or an explicitly injected
 // private tracer arrive keyed by the neatlogs.* contract.
 type normalizingExporter struct {
-	next                  trace.SpanExporter
+	next trace.SpanExporter
+	// What is exported in place of the provider's resource: the provider adds
+	// OTEL_RESOURCE_ATTRIBUTES again, with the values buildResource left out.
+	resource              *resource.Resource
 	mapper                *attributes.Mapper
 	mask                  MaskFunc
 	delivery              *deliveryDiagnostics
@@ -74,6 +78,9 @@ func (e *normalizingExporter) ExportSpans(ctx context.Context, spans []trace.Rea
 			continue
 		}
 		stub := tracetest.SpanStubFromReadOnlySpan(s)
+		if e.resource != nil {
+			stub.Resource = e.resource
+		}
 		stub.Attributes = e.mapper.Normalize(stub.Attributes)
 		stub.Attributes = computeOperationalMetrics(stub, stub.Attributes)
 		stubs = append(stubs, stub)
@@ -121,6 +128,13 @@ func (e *normalizingExporter) ExportSpans(ctx context.Context, spans []trace.Rea
 		e.discardKeptAndRecord(stubs, keep)
 		return newUploadFailure("prepare", contextReason(ctx), contextRetryable(ctx))
 	}
+
+	// After the mask: it may have replaced both.
+	for index := range stubs {
+		stubs[index].Attributes = exportableAttributes(stubs[index].Attributes)
+		stubs[index].Resource = exportableResource(stubs[index].Resource)
+	}
+	confirmSourceFiles(ctx, stubs)
 
 	// Raw typed media is retained out of band. The accepted masked clone carries
 	// only opaque tokens, and this is the first point at which upload authority

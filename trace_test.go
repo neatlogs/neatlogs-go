@@ -57,6 +57,9 @@ func TestManualSpansCaptureCallerSource(t *testing.T) {
 	if path, _ := attrString(override, "neatlogs.code.file.path"); path != "mapped/tool.go" {
 		t.Errorf("explicit source file = %q, want mapped/tool.go", path)
 	}
+	if revision, ok := attrString(override, codeFileRevisionKey); ok {
+		t.Errorf("explicit source file confirmed by %q", revision)
+	}
 	if line, _ := attrInt(override, "neatlogs.code.line.number"); line != 72 {
 		t.Errorf("explicit source line = %d, want 72", line)
 	}
