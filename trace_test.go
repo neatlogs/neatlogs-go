@@ -2,7 +2,9 @@ package neatlogs
 
 import (
 	"context"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -848,4 +850,264 @@ func TestMask_ReceivesSanitizedSessionNameAndPropagatesToCompletionMarker(t *tes
 	if v, ok := attrString(byName(sink, completionMarkerName).Attributes, attrs.SessionName); !ok || v != "Masked Title" {
 		t.Errorf("completion marker session.name = %q (present %v), want Masked Title", v, ok)
 	}
+}
+
+func completionMarkerFor(sink *tracetest.InMemoryExporter, root tracetest.SpanStub) tracetest.SpanStub {
+	for _, s := range sink.GetSpans() {
+		if s.Name == completionMarkerName && s.Parent.SpanID() == root.SpanContext.SpanID() {
+			return s
+		}
+	}
+	return tracetest.SpanStub{}
+}
+
+func countAttrKey(kvs []attribute.KeyValue, key string) int {
+	n := 0
+	for _, kv := range kvs {
+		if string(kv.Key) == key {
+			n++
+		}
+	}
+	return n
+}
+
+func assertNoInternalSessionAttrs(t *testing.T, label string, kvs []attribute.KeyValue) {
+	t.Helper()
+	for _, kv := range kvs {
+		k := string(kv.Key)
+		if k == internalContextSessionIDKey || k == internalContextSessionNameKey {
+			t.Errorf("%s leaked internal attribute %s=%q", label, k, kv.Value.AsString())
+		}
+	}
+}
+
+func TestRootSpan_SessionIDOverrideDoesNotClobberOrInheritStaleSessionName(t *testing.T) {
+	sink := tracetest.NewInMemoryExporter()
+	var maskSawInternal bool
+	client, err := NewClient(
+		context.Background(),
+		Config{
+			WorkflowName: "session-override",
+			Mask: func(_ context.Context, data SpanData) (*SpanData, error) {
+				for _, kv := range data.Attributes {
+					if string(kv.Key) == internalContextSessionIDKey || string(kv.Key) == internalContextSessionNameKey {
+						maskSawInternal = true
+					}
+				}
+				return &data, nil
+			},
+		},
+		WithExporter(sink),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Shutdown(context.Background())
+
+	identifiedCtx := Identify(client.Context(context.Background()), IdentifyOptions{
+		SessionID:   "sess_A",
+		SessionName: "Title A",
+	})
+
+	// 1. StartSpan overrides neatlogs.session.id -> keeps sess_B, omits Title A.
+	_, _, endStartNeatlogs := StartSpan(
+		identifiedCtx,
+		"override_start_neatlogs_id",
+		attrs.KindWorkflow,
+		attribute.String(attrs.SessionID, "sess_B"),
+	)
+	endStartNeatlogs()
+
+	// 2. StartSpan overrides vendor session.id -> normalizes to sess_B, omits Title A.
+	_, _, endStartVendor := StartSpan(
+		identifiedCtx,
+		"override_start_vendor_id",
+		attrs.KindWorkflow,
+		attribute.String("session.id", "sess_B"),
+	)
+	endStartVendor()
+
+	// 3. Post-start SetAttributes overrides neatlogs.session.id -> keeps sess_B, drops Title A.
+	_, postNeatlogsSpan, endPostNeatlogs := Trace(identifiedCtx, "override_post_neatlogs_id")
+	postNeatlogsSpan.SetAttributes(attribute.String(attrs.SessionID, "sess_B"))
+	endPostNeatlogs()
+
+	// 4. Post-start SetAttributes overrides vendor session.id -> normalizes to sess_B, drops Title A.
+	_, postVendorSpan, endPostVendor := Trace(identifiedCtx, "override_post_vendor_id")
+	postVendorSpan.SetAttributes(attribute.String("session.id", "sess_B"))
+	endPostVendor()
+
+	// 5. StartSpan overrides neatlogs.session.id AND supplies explicit neatlogs.session.name -> preserves explicit title.
+	_, _, endStartBoth := StartSpan(
+		identifiedCtx,
+		"override_start_with_name",
+		attrs.KindWorkflow,
+		attribute.String(attrs.SessionID, "sess_B"),
+		attribute.String(attrs.SessionName, "  Title\tB  "),
+	)
+	endStartBoth()
+
+	// 6. StartSpan overrides vendor session.id AND supplies explicit neatlogs.session.name -> preserves explicit title.
+	_, _, endStartVendorBoth := StartSpan(
+		identifiedCtx,
+		"override_start_vendor_with_name",
+		attrs.KindWorkflow,
+		attribute.String("session.id", "sess_B"),
+		attribute.String(attrs.SessionName, "  Vendor Title B  "),
+	)
+	endStartVendorBoth()
+
+	// 7. Post-start SetAttributes overrides neatlogs.session.id AND supplies explicit neatlogs.session.name -> preserves explicit title.
+	_, postBothSpan, endPostBoth := Trace(identifiedCtx, "override_post_with_name")
+	postBothSpan.SetAttributes(
+		attribute.String(attrs.SessionID, "sess_B"),
+		attribute.String(attrs.SessionName, "  Post Title B  "),
+	)
+	endPostBoth()
+
+	// 8. StartSpan passes the SAME session.id as context -> inherits Title A.
+	_, _, endSameID := StartSpan(
+		identifiedCtx,
+		"same_start_session_id",
+		attrs.KindWorkflow,
+		attribute.String(attrs.SessionID, "sess_A"),
+	)
+	endSameID()
+
+	if err := client.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if maskSawInternal {
+		t.Fatal("Config.Mask observed internal session-tracking marker attribute")
+	}
+
+	cases := []struct {
+		spanName     string
+		wantID       string
+		wantName     string
+		wantNamePres bool
+	}{
+		{spanName: "override_start_neatlogs_id", wantID: "sess_B", wantNamePres: false},
+		{spanName: "override_start_vendor_id", wantID: "sess_B", wantNamePres: false},
+		{spanName: "override_post_neatlogs_id", wantID: "sess_B", wantNamePres: false},
+		{spanName: "override_post_vendor_id", wantID: "sess_B", wantNamePres: false},
+		{spanName: "override_start_with_name", wantID: "sess_B", wantName: "Title B", wantNamePres: true},
+		{spanName: "override_start_vendor_with_name", wantID: "sess_B", wantName: "Vendor Title B", wantNamePres: true},
+		{spanName: "override_post_with_name", wantID: "sess_B", wantName: "Post Title B", wantNamePres: true},
+		{spanName: "same_start_session_id", wantID: "sess_A", wantName: "Title A", wantNamePres: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.spanName, func(t *testing.T) {
+			root := byName(sink, tc.spanName)
+			if root.Name != tc.spanName {
+				t.Fatalf("missing root span %s", tc.spanName)
+			}
+			marker := completionMarkerFor(sink, root)
+			if marker.Name != completionMarkerName {
+				t.Fatalf("missing completion marker for %s", tc.spanName)
+			}
+
+			for label, kvs := range map[string][]attribute.KeyValue{
+				"root":   root.Attributes,
+				"marker": marker.Attributes,
+			} {
+				assertNoInternalSessionAttrs(t, label, kvs)
+				gotID, okID := attrString(kvs, attrs.SessionID)
+				if !okID || gotID != tc.wantID {
+					t.Errorf("%s session.id = %q (present %v), want %q", label, gotID, okID, tc.wantID)
+				}
+				gotName, okName := attrString(kvs, attrs.SessionName)
+				if okName != tc.wantNamePres || (tc.wantNamePres && gotName != tc.wantName) {
+					t.Errorf("%s session.name = %q (present %v), want %q (present %v)", label, gotName, okName, tc.wantName, tc.wantNamePres)
+				}
+			}
+		})
+	}
+}
+
+func TestMask_PostMaskSessionNameDeduplicationAndSanitization(t *testing.T) {
+	sink := tracetest.NewInMemoryExporter()
+	client, err := NewClient(
+		context.Background(),
+		Config{
+			WorkflowName: "mask-session-name-post-sanitize",
+			Mask: func(_ context.Context, data SpanData) (*SpanData, error) {
+				switch data.Name {
+				case "mask_dup_and_secret":
+					data.Attributes = append(
+						data.Attributes,
+						attribute.String(attrs.SessionName, "  Updated\tsk-1234567890abcdef  "),
+					)
+				case "mask_clear_with_whitespace":
+					data.Attributes = append(
+						data.Attributes,
+						attribute.String(attrs.SessionName, "   \t\u200b  "),
+					)
+				case "mask_overlong_emoji":
+					data.Attributes = append(
+						data.Attributes,
+						attribute.String(attrs.SessionName, strings.Repeat("🚀", 260)),
+					)
+				}
+				return &data, nil
+			},
+		},
+		WithExporter(sink),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Shutdown(context.Background())
+
+	ctx := Identify(client.Context(context.Background()), IdentifyOptions{
+		SessionID:   "sess_mask_post",
+		SessionName: "Initial Title",
+	})
+
+	for _, name := range []string{"mask_dup_and_secret", "mask_clear_with_whitespace", "mask_overlong_emoji"} {
+		_, _, end := Trace(ctx, name)
+		end()
+	}
+	if err := client.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("duplicate appended by Mask is deduplicated and scrubbed", func(t *testing.T) {
+		root := byName(sink, "mask_dup_and_secret")
+		marker := completionMarkerFor(sink, root)
+		for label, kvs := range map[string][]attribute.KeyValue{"root": root.Attributes, "marker": marker.Attributes} {
+			if count := countAttrKey(kvs, attrs.SessionName); count != 1 {
+				t.Fatalf("%s session.name count = %d, want 1", label, count)
+			}
+			if got, ok := attrString(kvs, attrs.SessionName); !ok || got != "Updated [REDACTED]" {
+				t.Errorf("%s session.name = %q (present %v), want %q", label, got, ok, "Updated [REDACTED]")
+			}
+		}
+	})
+
+	t.Run("whitespace appended by Mask omits session.name", func(t *testing.T) {
+		root := byName(sink, "mask_clear_with_whitespace")
+		marker := completionMarkerFor(sink, root)
+		for label, kvs := range map[string][]attribute.KeyValue{"root": root.Attributes, "marker": marker.Attributes} {
+			if count := countAttrKey(kvs, attrs.SessionName); count != 0 {
+				t.Fatalf("%s session.name count = %d, want 0", label, count)
+			}
+		}
+	})
+
+	t.Run("overlong value written by Mask is capped to 255 runes", func(t *testing.T) {
+		root := byName(sink, "mask_overlong_emoji")
+		marker := completionMarkerFor(sink, root)
+		want := strings.Repeat("🚀", maxSessionNameRunes)
+		for label, kvs := range map[string][]attribute.KeyValue{"root": root.Attributes, "marker": marker.Attributes} {
+			if count := countAttrKey(kvs, attrs.SessionName); count != 1 {
+				t.Fatalf("%s session.name count = %d, want 1", label, count)
+			}
+			got, ok := attrString(kvs, attrs.SessionName)
+			if !ok || !utf8.ValidString(got) || utf8.RuneCountInString(got) != maxSessionNameRunes || got != want {
+				t.Errorf("%s session.name runes = %d (present %v), want %d", label, utf8.RuneCountInString(got), ok, maxSessionNameRunes)
+			}
+		}
+	})
 }

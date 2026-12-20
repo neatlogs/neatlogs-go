@@ -22,13 +22,24 @@ type identityProcessor struct{}
 
 var _ sdktrace.SpanProcessor = (*identityProcessor)(nil)
 
+const (
+	vendorSessionIDKey            = "session.id"
+	internalContextSessionIDKey   = "neatlogs._internal.ctx_session_id"
+	internalContextSessionNameKey = "neatlogs._internal.ctx_session_name"
+)
+
 func (p *identityProcessor) OnStart(parent context.Context, s sdktrace.ReadWriteSpan) {
 	if s == nil || s.Parent().IsValid() {
 		return // not a root span
 	}
 	sessionID, sessionName, parentSessionID, featureName, entryPoint := sessionIdentityFromContext(parent)
-	if sessionID != "" {
+	explicitSessionID, hasExplicitSessionID := explicitSpanSessionID(s)
+	if !hasExplicitSessionID && sessionID != "" {
 		s.SetAttributes(attribute.String(attrs.SessionID, sessionID))
+	}
+	effectiveStartSessionID := sessionID
+	if hasExplicitSessionID {
+		effectiveStartSessionID = explicitSessionID
 	}
 	if existing, hasExplicit := spanAttribute(s, attrs.SessionName); hasExplicit {
 		if existing.Type() == attribute.STRING {
@@ -36,8 +47,12 @@ func (p *identityProcessor) OnStart(parent context.Context, s sdktrace.ReadWrite
 		} else {
 			s.SetAttributes(attribute.String(attrs.SessionName, ""))
 		}
-	} else if sessionName != "" {
-		s.SetAttributes(attribute.String(attrs.SessionName, sessionName))
+	} else if sessionName != "" && effectiveStartSessionID == sessionID {
+		s.SetAttributes(
+			attribute.String(attrs.SessionName, sessionName),
+			attribute.String(internalContextSessionIDKey, sessionID),
+			attribute.String(internalContextSessionNameKey, sessionName),
+		)
 	}
 	if parentSessionID != "" {
 		s.SetAttributes(attribute.String(attrs.SessionParentID, parentSessionID))
@@ -58,13 +73,28 @@ func (p *identityProcessor) OnStart(parent context.Context, s sdktrace.ReadWrite
 	}
 }
 
+func explicitSpanSessionID(s sdktrace.ReadOnlySpan) (string, bool) {
+	if v, ok := spanAttribute(s, vendorSessionIDKey); ok && v.Type() == attribute.STRING && v.AsString() != "" {
+		return v.AsString(), true
+	}
+	if v, ok := spanAttribute(s, attrs.SessionID); ok && v.Type() == attribute.STRING && v.AsString() != "" {
+		return v.AsString(), true
+	}
+	return "", false
+}
+
 func spanAttribute(s sdktrace.ReadOnlySpan, key string) (attribute.Value, bool) {
+	var (
+		val   attribute.Value
+		found bool
+	)
 	for _, kv := range s.Attributes() {
 		if string(kv.Key) == key {
-			return kv.Value, true
+			val = kv.Value
+			found = true
 		}
 	}
-	return attribute.Value{}, false
+	return val, found
 }
 
 func (p *identityProcessor) OnEnd(sdktrace.ReadOnlySpan)      {}

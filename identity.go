@@ -45,9 +45,12 @@ const (
 )
 
 const (
-	maxSessionNameScanBytes = 2048
-	maxSessionNameRunes     = 255
-	redactedSessionToken    = "[REDACTED]"
+	maxSessionNameRawBytes      = 65536
+	maxSessionNameCleanedRunes  = 1024
+	maxSessionNameTokenExtRunes = 512
+	maxSessionNameTokenExtBytes = 4096
+	maxSessionNameRunes         = 255
+	redactedSessionToken        = "[REDACTED]"
 )
 
 // sessionNameSecretPatterns scrubs high-confidence secret/credential tokens
@@ -55,12 +58,13 @@ const (
 // JWT and API key patterns so "Bearer <token>" becomes a single "[REDACTED]".
 var sessionNameSecretPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}`),
-	regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----)?`),
-	regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`),
+	regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*(?:PRIVATE(?: KEY(?: BLOCK)?)?-{0,5}|[A-Z0-9]+-----)[\s\S]*?(?:-----END [A-Z0-9 ]+-----|$)`),
+	regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]*)?`),
 	regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{16,}`),
 	regexp.MustCompile(`\b(?:nli|nlsa|nloa|nlor|nldc|nlpk|nlac|nlw)_[A-Za-z0-9_-]{12,}`),
-	regexp.MustCompile(`\bAKIA[0-9A-Z]{16}`),
-	regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{20,}`),
+	regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}`),
+	regexp.MustCompile(`\b(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{20,}`),
+	regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9-]{10,}`),
 }
 
 // IdentifyOptions carries the request-scoped identity for Identify. All fields
@@ -80,9 +84,11 @@ type IdentifyOptions struct {
 // returned context into Trace and/or your wrapped LLM calls; the (auto-)root
 // span picks the identity up. Only set fields are bound, so calling Identify
 // again overrides individual fields without clearing the others — except that
-// switching to a new SessionID without specifying SessionName clears any
-// inherited SessionName so a child session never silently inherits its parent's
-// title.
+// switching to a new SessionID without a non-empty sanitized SessionName clears
+// any inherited SessionName so a child session never silently inherits its
+// parent's title. When SessionID is empty or unchanged, a blank or
+// whitespace-only SessionName is ignored (matching SessionFeatureName and
+// SessionEntryPoint), preserving any previously bound SessionName.
 func Identify(ctx context.Context, opts IdentifyOptions) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
@@ -91,8 +97,8 @@ func Identify(ctx context.Context, opts IdentifyOptions) context.Context {
 	if opts.SessionID != "" {
 		ctx = context.WithValue(ctx, sessionIDKey, opts.SessionID)
 	}
-	if opts.SessionName != "" {
-		ctx = context.WithValue(ctx, sessionNameKey, sanitizeSessionName(opts.SessionName))
+	if sanitizedName := sanitizeSessionName(opts.SessionName); sanitizedName != "" {
+		ctx = context.WithValue(ctx, sessionNameKey, sanitizedName)
 	} else if opts.SessionID != "" && opts.SessionID != prevSessionID {
 		ctx = context.WithValue(ctx, sessionNameKey, "")
 	}
@@ -117,47 +123,105 @@ func Identify(ctx context.Context, opts IdentifyOptions) context.Context {
 	return ctx
 }
 
-// sanitizeSessionName cleans a session title fail-open: bounds the raw scan to
-// a valid UTF-8 byte boundary, strips ASCII/C1/Unicode Bidi controls, collapses
-// whitespace runs to single ASCII spaces, trims ends, caps at 255 Unicode runes
-// before running RE2 regexes, and scrubs high-confidence secret tokens. Returns
-// "" when the cleaned result is empty so callers omit the attribute.
+// sanitizeSessionName cleans a session title fail-open in a single linear pass:
+// streams UTF-8 runes up to a bounded raw DoS ceiling, strips invalid UTF-8 and
+// ASCII/C1/Bidi/zero-width control runes, collapses whitespace runs on the fly
+// into a bounded pre-scrubbing rune buffer (extending through boundary-straddling
+// tokens so secrets are never truncated below their match patterns), scrubs
+// high-confidence secret tokens with linear-time RE2 regexes before applying
+// the final 255-rune cap and trimming. Returns "" when empty so callers omit
+// the attribute.
 func sanitizeSessionName(raw string) string {
 	if raw == "" {
 		return ""
 	}
-	bounded := boundUTF8Bytes(raw, maxSessionNameScanBytes)
 
-	runes := make([]rune, 0, min(len(bounded), maxSessionNameRunes))
+	runes := make([]rune, 0, min(len(raw), maxSessionNameRunes))
+	pos := 0
 	pendingSpace := false
-	for _, r := range bounded {
+	inToken := false
+	tokenStart := 0
+
+	for pos < len(raw) && pos < maxSessionNameRawBytes && len(runes) < maxSessionNameCleanedRunes {
+		r, size := utf8.DecodeRuneInString(raw[pos:])
+		if r == utf8.RuneError && size == 1 {
+			pos += size
+			continue
+		}
 		if isASCIIWhitespace(r) {
+			pos += size
 			if len(runes) > 0 {
 				pendingSpace = true
 			}
+			inToken = false
 			continue
 		}
 		if isStrippedSessionNameControl(r) {
+			pos += size
 			continue
 		}
 		if unicode.IsSpace(r) {
+			pos += size
 			if len(runes) > 0 {
 				pendingSpace = true
 			}
+			inToken = false
 			continue
 		}
 		if pendingSpace {
-			if len(runes)+1 >= maxSessionNameRunes {
+			if len(runes)+1 >= maxSessionNameCleanedRunes {
 				break
 			}
 			runes = append(runes, ' ')
 			pendingSpace = false
 		}
-		if len(runes) >= maxSessionNameRunes {
-			break
+		if !inToken {
+			inToken = true
+			tokenStart = len(runes)
 		}
 		runes = append(runes, r)
+		pos += size
 	}
+
+	if inToken && pos < len(raw) {
+		extByteLimit := pos + maxSessionNameTokenExtBytes
+		extRuneLimit := len(runes) + maxSessionNameTokenExtRunes
+		truncatedToken := false
+
+		for pos < len(raw) {
+			if pos >= extByteLimit {
+				truncatedToken = true
+				break
+			}
+			r, size := utf8.DecodeRuneInString(raw[pos:])
+			pos += size
+			if r == utf8.RuneError && size == 1 {
+				continue
+			}
+			if isASCIIWhitespace(r) {
+				break
+			}
+			if isStrippedSessionNameControl(r) {
+				continue
+			}
+			if unicode.IsSpace(r) {
+				break
+			}
+			if len(runes) >= extRuneLimit {
+				truncatedToken = true
+				break
+			}
+			runes = append(runes, r)
+		}
+
+		if truncatedToken && tokenStart > 0 {
+			runes = runes[:tokenStart]
+			for len(runes) > 0 && runes[len(runes)-1] == ' ' {
+				runes = runes[:len(runes)-1]
+			}
+		}
+	}
+
 	if len(runes) == 0 {
 		return ""
 	}
@@ -166,21 +230,32 @@ func sanitizeSessionName(raw string) string {
 	for _, pattern := range sessionNameSecretPatterns {
 		cleaned = pattern.ReplaceAllString(cleaned, redactedSessionToken)
 	}
-	return strings.TrimSpace(cleaned)
+	return collapseAndCapRunes(cleaned, maxSessionNameRunes)
 }
 
-func boundUTF8Bytes(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
+func collapseAndCapRunes(s string, maxRunes int) string {
+	runes := make([]rune, 0, min(len(s), maxRunes))
+	pendingSpace := false
+	for _, r := range s {
+		if isASCIIWhitespace(r) || unicode.IsSpace(r) {
+			if len(runes) > 0 {
+				pendingSpace = true
+			}
+			continue
+		}
+		if pendingSpace {
+			if len(runes)+1 >= maxRunes {
+				break
+			}
+			runes = append(runes, ' ')
+			pendingSpace = false
+		}
+		if len(runes) >= maxRunes {
+			break
+		}
+		runes = append(runes, r)
 	}
-	limit := maxBytes
-	for limit > 0 && maxBytes-limit < utf8.UTFMax && !utf8.RuneStart(s[limit]) {
-		limit--
-	}
-	if limit < maxBytes && !utf8.FullRuneInString(s[limit:maxBytes]) {
-		return s[:limit]
-	}
-	return s[:maxBytes]
+	return strings.TrimSpace(string(runes))
 }
 
 func isASCIIWhitespace(r rune) bool {
@@ -200,13 +275,19 @@ func isStrippedSessionNameControl(r rune) bool {
 		return true
 	case r >= 0x80 && r <= 0x9F:
 		return true
+	case r == 0x00AD:
+		return true
 	case r == 0x061C:
 		return true
-	case r >= 0x200E && r <= 0x200F:
+	case r >= 0x200B && r <= 0x200F:
 		return true
 	case r >= 0x202A && r <= 0x202E:
 		return true
+	case r == 0x2060:
+		return true
 	case r >= 0x2066 && r <= 0x2069:
+		return true
+	case r == 0xFEFF:
 		return true
 	default:
 		return false

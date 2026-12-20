@@ -35,8 +35,8 @@ func TestSanitizeSessionName_ControlsAndWhitespace(t *testing.T) {
 			want: "",
 		},
 		{
-			name: "controls and bidi only",
-			in:   "\x00\x01\x1f\x7f\u0080\u0085\u009f\u061c\u200e\u200f\u202a\u202e\u2066\u2069",
+			name: "controls bidi and zero-width only",
+			in:   "\x00\x01\x1f\x7f\u0080\u0085\u009f\u00ad\u061c\u200b\u200c\u200d\u200e\u200f\u202a\u202e\u2060\u2066\u2069\ufeff",
 			want: "",
 		},
 		{
@@ -45,8 +45,8 @@ func TestSanitizeSessionName_ControlsAndWhitespace(t *testing.T) {
 			want: "Billing Issue Q4 Review",
 		},
 		{
-			name: "strip ascii c1 and bidi controls without merging space-separated words",
-			in:   " \x00Hello \u202e \x07World\x7f\u0080\u0085\u009f\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u2066\u2067\u2068\u2069! ",
+			name: "strip ascii c1 bidi and zero-width controls without merging space-separated words",
+			in:   " \x00Hello \u202e\u200b \x07World\x7f\u0080\u0085\u009f\u00ad\u061c\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u2060\u2066\u2067\u2068\u2069\ufeff! ",
 			want: "Hello World!",
 		},
 		{
@@ -135,20 +135,37 @@ func TestSanitizeSessionName_RuneSafeTruncation(t *testing.T) {
 		}
 	})
 
+	t.Run("4-byte emoji straddling 65536 byte raw ceiling never splits UTF-8", func(t *testing.T) {
+		for _, prefixLen := range []int{65533, 65534, 65535, 65536} {
+			in := strings.Repeat(" ", prefixLen) + "🚀hello"
+			got := sanitizeSessionName(in)
+			if !utf8.ValidString(got) {
+				t.Fatalf("prefixLen=%d produced invalid UTF-8: %x", prefixLen, []byte(got))
+			}
+		}
+	})
+
 	t.Run("invalid UTF-8 bytes handled fail-open", func(t *testing.T) {
 		got := sanitizeSessionName(string([]byte{0xff, 0xfe, 'O', 'K'}))
 		if !utf8.ValidString(got) {
 			t.Fatalf("expected valid UTF-8 output, got %x", []byte(got))
 		}
-		if !strings.HasSuffix(got, "OK") {
-			t.Fatalf("got %q, want suffix OK", got)
+		if got != "OK" {
+			t.Fatalf("got %q, want %q", got, "OK")
 		}
 	})
 }
 
 func TestSanitizeSessionName_SecretScrubbing(t *testing.T) {
 	// All tokens below are synthetic test fixtures matching high-confidence formats.
+	// PEM banners are assembled at runtime to avoid static literal key headers in source.
+	pemBegin := "-----BEGIN "
+	pemEnd := "-----END "
 	jwtFixture := "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+	longJWTFixture := "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5LTEifQ." +
+		strings.Repeat("eyJzdWIiOiIxMjM0NTY3ODkwIiwicm9sZSI6ImFkbWluIn0", 5) + "." +
+		strings.Repeat("AbCdEf0123456789_-", 5) // >350 runes
+	twoSegmentJWTFixture := "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxMjM0NTY3ODkwIiwicm9sZSI6ImFkbWluIn0"
 
 	tests := []struct {
 		name string
@@ -186,13 +203,33 @@ func TestSanitizeSessionName_SecretScrubbing(t *testing.T) {
 			want: "Inspect [REDACTED] claims",
 		},
 		{
-			name: "pem private key header",
-			in:   "Rotate -----BEGIN PRIVATE KEY----- now",
-			want: "Rotate [REDACTED] now",
+			name: "real-length over-300-rune jwt",
+			in:   "Auth " + longJWTFixture + " ok",
+			want: "Auth [REDACTED] ok",
 		},
 		{
-			name: "pem rsa private key block",
-			in:   "Key:\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA0000\n-----END RSA PRIVATE KEY-----\nok",
+			name: "two-segment jwt",
+			in:   "Unsigned " + twoSegmentJWTFixture + " token",
+			want: "Unsigned [REDACTED] token",
+		},
+		{
+			name: "unclosed pem private key redacts through end of string",
+			in:   "Rotate " + pemBegin + "PRIVATE KEY-----\nMIIEpAIBAAKCAQEA0000secretscalar",
+			want: "Rotate [REDACTED]",
+		},
+		{
+			name: "truncated pem private key header redacts through end of string",
+			in:   "Prefix " + pemBegin + "EC PRIVATE",
+			want: "Prefix [REDACTED]",
+		},
+		{
+			name: "prefixed unclosed ec pem key over 255 runes redacts entire body",
+			in:   strings.Repeat("a", 40) + " " + pemBegin + "EC PRIVATE KEY-----\n" + strings.Repeat("MHcCAQEEIP0123456789abcdefABCDEF\n", 10),
+			want: strings.Repeat("a", 40) + " [REDACTED]",
+		},
+		{
+			name: "pem rsa private key block with closing banner preserves trailing text",
+			in:   "Key:\n" + pemBegin + "RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA0000\n" + pemEnd + "RSA PRIVATE KEY-----\nok",
 			want: "Key: [REDACTED] ok",
 		},
 		{
@@ -236,8 +273,13 @@ func TestSanitizeSessionName_SecretScrubbing(t *testing.T) {
 			want: "Key [REDACTED]",
 		},
 		{
-			name: "aws access key id",
+			name: "aws AKIA access key id",
 			in:   "Deploy AKIA0123456789ABCDEF prod",
+			want: "Deploy [REDACTED] prod",
+		},
+		{
+			name: "aws ASIA temporary access key id",
+			in:   "Deploy ASIA0123456789ABCDEF prod",
 			want: "Deploy [REDACTED] prod",
 		},
 		{
@@ -266,9 +308,34 @@ func TestSanitizeSessionName_SecretScrubbing(t *testing.T) {
 			want: "Repo [REDACTED]",
 		},
 		{
+			name: "github fine-grained pat token",
+			in:   "Repo github_pat_11ABCDEFG0123456789_abcdefghij0123456789",
+			want: "Repo [REDACTED]",
+		},
+		{
+			name: "slack bot token",
+			in:   "Notify xoxb-1234567890-1234567890-abcdef",
+			want: "Notify [REDACTED]",
+		},
+		{
+			name: "slack user token",
+			in:   "Notify xoxp-1234567890-abcdef",
+			want: "Notify [REDACTED]",
+		},
+		{
+			name: "slack app token",
+			in:   "Notify xoxa-2-1234567890-abcdef",
+			want: "Notify [REDACTED]",
+		},
+		{
 			name: "bidi control inside secret does not evade scrubber",
 			in:   "sk-\u202e1234567890abcdef",
 			want: "[REDACTED]",
+		},
+		{
+			name: "zero-width space U+200B inside secret does not evade scrubber",
+			in:   "Key sk-\u200b1234567890abcdef and nli_\u200b1234567890ab and ASIA\u200b0123456789ABCDEF",
+			want: "Key [REDACTED] and [REDACTED] and [REDACTED]",
 		},
 		{
 			name: "non-secret word containing sk- is not falsely redacted",
@@ -285,6 +352,88 @@ func TestSanitizeSessionName_SecretScrubbing(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSanitizeSessionName_BoundaryStraddlingAndPaddingSecrets(t *testing.T) {
+	prefix240 := strings.Repeat("a", 240)
+	wantPrefix240 := prefix240 + " [REDACTED]"
+
+	t.Run("secrets straddling rune 255 are scrubbed before truncation", func(t *testing.T) {
+		secrets := []struct {
+			name   string
+			secret string
+			leak   string
+		}{
+			{name: "sk", secret: "sk-1234567890abcdef1234", leak: "sk-123"},
+			{name: "nli", secret: "nli_1234567890abcdef", leak: "nli_123"},
+			{name: "AKIA", secret: "AKIA0123456789ABCDEF", leak: "AKIA012"},
+			{name: "ASIA", secret: "ASIA0123456789ABCDEF", leak: "ASIA012"},
+			{name: "ghp", secret: "ghp_1234567890abcdefghij", leak: "ghp_123"},
+			{name: "github_pat", secret: "github_pat_11ABCDEFG_0123456789abcdef", leak: "github_pat"},
+			{name: "slack", secret: "xoxb-1234567890-abcdef", leak: "xoxb-123"},
+			{name: "Bearer", secret: "Bearer abcdef0123456789+/==", leak: "abcdef01"},
+		}
+		for _, tc := range secrets {
+			t.Run(tc.name, func(t *testing.T) {
+				got := sanitizeSessionName(prefix240 + " " + tc.secret)
+				if got != wantPrefix240 {
+					t.Fatalf("got %q (len=%d), want %q", got, utf8.RuneCountInString(got), wantPrefix240)
+				}
+				if strings.Contains(got, tc.leak) {
+					t.Fatalf("output leaked secret fragment %q: %q", tc.leak, got)
+				}
+				if utf8.RuneCountInString(got) > maxSessionNameRunes {
+					t.Fatalf("rune count %d exceeds %d", utf8.RuneCountInString(got), maxSessionNameRunes)
+				}
+			})
+		}
+	})
+
+	t.Run("over 2048 bytes of leading NUL control and whitespace padding before secret", func(t *testing.T) {
+		for _, pad := range []struct {
+			name string
+			raw  string
+		}{
+			{name: "3000 NUL bytes", raw: strings.Repeat("\x00", 3000) + "sk-1234567890abcdef"},
+			{name: "3000 mixed controls and spaces", raw: strings.Repeat("\x00\x1f \t\u200b\u202e", 600) + "Title ghp_1234567890abcdefghij"},
+			{name: "65530 NUL bytes straddling 65536 raw ceiling", raw: strings.Repeat("\x00", 65530) + "sk-1234567890abcdef"},
+		} {
+			t.Run(pad.name, func(t *testing.T) {
+				got := sanitizeSessionName(pad.raw)
+				if !strings.Contains(got, redactedSessionToken) {
+					t.Fatalf("expected redaction, got %q", got)
+				}
+				if strings.Contains(got, "sk-") || strings.Contains(got, "ghp_") || strings.Contains(got, "1234567890") {
+					t.Fatalf("leaked secret fragment in %q", got)
+				}
+			})
+		}
+	})
+
+	t.Run("oversized JWT over 1600 runes starting at rune 0 is scrubbed", func(t *testing.T) {
+		hugeJWT := "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9." +
+			strings.Repeat("eyJzdWIiOiIxMjM0NTY3ODkwIn0", 65) + ".signature123456"
+		got := sanitizeSessionName(hugeJWT)
+		if got != redactedSessionToken {
+			t.Fatalf("got %q, want %q", got, redactedSessionToken)
+		}
+	})
+
+	t.Run("truncated trailing partial token after rune 0 is dropped", func(t *testing.T) {
+		in := "SafeTitle " + strings.Repeat("Z", maxSessionNameCleanedRunes+maxSessionNameTokenExtRunes+50)
+		got := sanitizeSessionName(in)
+		if got != "SafeTitle" {
+			t.Fatalf("got %q, want %q", got, "SafeTitle")
+		}
+	})
+
+	t.Run("trailing token padded with >4096 NULs past raw ceiling is dropped", func(t *testing.T) {
+		in := "SafeTitle sk-" + strings.Repeat("\x00", maxSessionNameRawBytes+maxSessionNameTokenExtBytes+100) + "1234567890abcdef"
+		got := sanitizeSessionName(in)
+		if got != "SafeTitle" {
+			t.Fatalf("got %q, want %q", got, "SafeTitle")
+		}
+	})
 }
 
 func TestIdentify_SessionNameResetAndPreservation(t *testing.T) {
@@ -346,6 +495,26 @@ func TestIdentify_SessionNameResetAndPreservation(t *testing.T) {
 	sid, sname, _, _, _ = sessionIdentityFromContext(sameSessionCtx)
 	if sid != "sess_parent" || sname != "Parent Title" {
 		t.Fatalf("same-session identity = (%q, %q), want (sess_parent, Parent Title)", sid, sname)
+	}
+
+	// Whitespace-only SessionName with unchanged or empty SessionID is ignored,
+	// preserving prevSessionName consistently with SessionFeatureName/EntryPoint.
+	sameSessionWS := Identify(parentCtx, IdentifyOptions{
+		SessionID:   "sess_parent",
+		SessionName: "   \t\u200b  ",
+	})
+	sid, sname, _, _, _ = sessionIdentityFromContext(sameSessionWS)
+	if sid != "sess_parent" || sname != "Parent Title" {
+		t.Fatalf("same-session whitespace identity = (%q, %q), want (sess_parent, Parent Title)", sid, sname)
+	}
+
+	emptySessionWS := Identify(parentCtx, IdentifyOptions{
+		SessionName: "   \n  ",
+		EndUserID:   "user_4",
+	})
+	sid, sname, _, _, _ = sessionIdentityFromContext(emptySessionWS)
+	if sid != "sess_parent" || sname != "Parent Title" {
+		t.Fatalf("empty-session whitespace identity = (%q, %q), want (sess_parent, Parent Title)", sid, sname)
 	}
 
 	// Nil context is handled fail-open.
