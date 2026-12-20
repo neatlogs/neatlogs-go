@@ -89,3 +89,50 @@ func spanKindOf(kvs []attribute.KeyValue) string {
 	}
 	return ""
 }
+
+// Auto-root stamps sanitized session.name on the synthetic WORKFLOW root only,
+// never on the child provider span nested beneath it.
+func TestAutoRoot_StampsSessionNameOnWorkflowRootOnly(t *testing.T) {
+	ctx := context.Background()
+	sink := tracetest.NewInMemoryExporter()
+	sd, err := Init(ctx, Config{WorkflowName: "wf-autoroot-session-name"}, WithExporter(sink))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sd(ctx)
+
+	ctx = Identify(ctx, IdentifyOptions{
+		SessionID:   "autoroot_sess",
+		SessionName: "  Auto\u202e Root\tTitle sk-1234567890abcdef  ",
+	})
+	_, span, end := StartProviderSpan(ctx, "google_genai.models.generate_content", attrs.KindLLM)
+	span.SetAttributes(attribute.String(attrs.SpanKind, attrs.KindLLM))
+	end()
+	if err := Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var workflowRoot, llmChild tracetest.SpanStub
+	var sawRoot, sawChild bool
+	for _, s := range sink.GetSpans() {
+		switch spanKindOf(s.Attributes) {
+		case attrs.KindWorkflow:
+			if !s.Parent.IsValid() {
+				workflowRoot = s
+				sawRoot = true
+			}
+		case attrs.KindLLM:
+			llmChild = s
+			sawChild = true
+		}
+	}
+	if !sawRoot || !sawChild {
+		t.Fatalf("expected both auto-root workflow (seen=%v) and llm child (seen=%v)", sawRoot, sawChild)
+	}
+	if v, ok := attrString(workflowRoot.Attributes, attrs.SessionName); !ok || v != "Auto Root Title [REDACTED]" {
+		t.Errorf("auto-root session.name = %q (present %v), want %q", v, ok, "Auto Root Title [REDACTED]")
+	}
+	if v, ok := attrString(llmChild.Attributes, attrs.SessionName); ok {
+		t.Errorf("llm child span must not carry session.name, got %q", v)
+	}
+}

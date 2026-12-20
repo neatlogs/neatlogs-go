@@ -105,6 +105,7 @@ const KindRetriever = "retriever"
 const (
 	WorkflowName       = "neatlogs.workflow_name"
 	SessionID          = "neatlogs.session.id"
+	SessionName        = "neatlogs.session.name"
 	SessionParentID    = "neatlogs.session.parent_id"
 	SessionFeatureName = "neatlogs.session.feature.name"
 	SessionEntryPoint  = "neatlogs.session.entry_point"

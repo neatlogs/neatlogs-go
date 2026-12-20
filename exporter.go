@@ -75,6 +75,7 @@ func (e *normalizingExporter) ExportSpans(ctx context.Context, spans []trace.Rea
 		}
 		stub := tracetest.SpanStubFromReadOnlySpan(s)
 		stub.Attributes = e.mapper.Normalize(stub.Attributes)
+		stub.Attributes = sanitizeSessionNameAttributes(stub.Attributes)
 		stub.Attributes = computeOperationalMetrics(stub, stub.Attributes)
 		stubs = append(stubs, stub)
 		if err := ctx.Err(); err != nil {
@@ -205,6 +206,7 @@ func completionMarkerStub(root spanStub) spanStub {
 	}
 	identityKeys := map[attribute.Key]struct{}{
 		attribute.Key(attributes.SessionID):          {},
+		attribute.Key(attributes.SessionName):        {},
 		attribute.Key(attributes.SessionParentID):    {},
 		attribute.Key(attributes.SessionFeatureName): {},
 		attribute.Key(attributes.SessionEntryPoint):  {},
@@ -326,4 +328,35 @@ func callMaskSafely(mask MaskFunc, ctx context.Context, data SpanData) (masked *
 
 func (e *normalizingExporter) Shutdown(ctx context.Context) error {
 	return e.next.Shutdown(ctx)
+}
+
+// sanitizeSessionNameAttributes enforces fail-open sanitization of
+// neatlogs.session.name at the exporter boundary and drops empty or non-string
+// values so invalid explicit or post-start attributes are omitted cleanly.
+func sanitizeSessionNameAttributes(kvs []attribute.KeyValue) []attribute.KeyValue {
+	for i, kv := range kvs {
+		if string(kv.Key) != attributes.SessionName {
+			continue
+		}
+		sanitized := ""
+		if kv.Value.Type() == attribute.STRING {
+			sanitized = sanitizeSessionName(kv.Value.AsString())
+		}
+		if sanitized == "" {
+			filtered := make([]attribute.KeyValue, 0, len(kvs)-1)
+			for _, item := range kvs {
+				if string(item.Key) != attributes.SessionName {
+					filtered = append(filtered, item)
+				}
+			}
+			return filtered
+		}
+		if kv.Value.AsString() != sanitized {
+			cloned := append([]attribute.KeyValue(nil), kvs...)
+			cloned[i] = attribute.String(attributes.SessionName, sanitized)
+			return cloned
+		}
+		return kvs
+	}
+	return kvs
 }

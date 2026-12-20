@@ -116,12 +116,17 @@ func TestNormalize_NeatlogsPassthrough(t *testing.T) {
 		attribute.String(LLMModelName, "gemini-2.5-flash"),
 		attribute.Int(LLMTokenPrompt, 7),
 		attribute.Int(LLMTokenTotal, 10),
+		attribute.String(SessionName, "Billing Inquiry"),
 	}
 	got := toMap(Default().Normalize(in))
 
 	checkStr(t, got, LLMModelName, "gemini-2.5-flash")
 	checkInt(t, got, LLMTokenPrompt, 7)
 	checkInt(t, got, LLMTokenTotal, 10)
+	checkStr(t, got, SessionName, "Billing Inquiry")
+	if SessionName != "neatlogs.session.name" {
+		t.Errorf("SessionName = %q, want neatlogs.session.name", SessionName)
+	}
 }
 
 // execute_tool spans (Google ADK tool calls) classify as tool kind.

@@ -23,12 +23,21 @@ type identityProcessor struct{}
 var _ sdktrace.SpanProcessor = (*identityProcessor)(nil)
 
 func (p *identityProcessor) OnStart(parent context.Context, s sdktrace.ReadWriteSpan) {
-	if s.Parent().IsValid() {
+	if s == nil || s.Parent().IsValid() {
 		return // not a root span
 	}
-	sessionID, parentSessionID, featureName, entryPoint := sessionIdentityFromContext(parent)
+	sessionID, sessionName, parentSessionID, featureName, entryPoint := sessionIdentityFromContext(parent)
 	if sessionID != "" {
 		s.SetAttributes(attribute.String(attrs.SessionID, sessionID))
+	}
+	if existing, hasExplicit := spanAttribute(s, attrs.SessionName); hasExplicit {
+		if existing.Type() == attribute.STRING {
+			s.SetAttributes(attribute.String(attrs.SessionName, sanitizeSessionName(existing.AsString())))
+		} else {
+			s.SetAttributes(attribute.String(attrs.SessionName, ""))
+		}
+	} else if sessionName != "" {
+		s.SetAttributes(attribute.String(attrs.SessionName, sessionName))
 	}
 	if parentSessionID != "" {
 		s.SetAttributes(attribute.String(attrs.SessionParentID, parentSessionID))
@@ -47,6 +56,15 @@ func (p *identityProcessor) OnStart(parent context.Context, s sdktrace.ReadWrite
 			s.SetAttributes(attribute.String(attrs.EndUserMetadata, encoded))
 		}
 	}
+}
+
+func spanAttribute(s sdktrace.ReadOnlySpan, key string) (attribute.Value, bool) {
+	for _, kv := range s.Attributes() {
+		if string(kv.Key) == key {
+			return kv.Value, true
+		}
+	}
+	return attribute.Value{}, false
 }
 
 func (p *identityProcessor) OnEnd(sdktrace.ReadOnlySpan)      {}

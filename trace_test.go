@@ -569,3 +569,283 @@ func TestIdentityProcessor_StampsPrivateProviderRoot(t *testing.T) {
 		t.Errorf("adk root end_user.metadata = %q, want JSON", v)
 	}
 }
+
+func TestTrace_StampsSanitizedSessionNameOnRootOnly(t *testing.T) {
+	ctx := context.Background()
+	sink := tracetest.NewInMemoryExporter()
+	sd, err := Init(ctx, Config{WorkflowName: "wf"}, WithExporter(sink))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sd(ctx)
+
+	ctx = Identify(ctx, IdentifyOptions{
+		SessionID:   "chat_named_1",
+		SessionName: "  Billing\tHelp\u202e sk-1234567890abcdef  ",
+		EndUserID:   "user_1",
+	})
+	rootCtx, _, endRoot := Trace(ctx, "named_root")
+	_, _, endChildTrace := Trace(rootCtx, "named_child_trace")
+	endChildTrace()
+	_, _, endChildTool := StartSpan(rootCtx, "named_child_tool", attrs.KindTool)
+	endChildTool()
+	endRoot()
+	if err := Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	root := byName(sink, "named_root")
+	if v, ok := attrString(root.Attributes, attrs.SessionName); !ok || v != "Billing Help [REDACTED]" {
+		t.Errorf("root session.name = %q (present %v), want %q", v, ok, "Billing Help [REDACTED]")
+	}
+	marker := byName(sink, completionMarkerName)
+	if v, ok := attrString(marker.Attributes, attrs.SessionName); !ok || v != "Billing Help [REDACTED]" {
+		t.Errorf("completion marker session.name = %q (present %v), want %q", v, ok, "Billing Help [REDACTED]")
+	}
+	for _, childName := range []string{"named_child_trace", "named_child_tool"} {
+		child := byName(sink, childName)
+		if child.Name != childName {
+			t.Fatalf("missing child span %s", childName)
+		}
+		if v, ok := attrString(child.Attributes, attrs.SessionName); ok {
+			t.Errorf("child span %s must not carry session.name, got %q", childName, v)
+		}
+	}
+}
+
+func TestTrace_OmitsWhitespaceOnlySessionName(t *testing.T) {
+	ctx := context.Background()
+	sink := tracetest.NewInMemoryExporter()
+	sd, err := Init(ctx, Config{WorkflowName: "wf"}, WithExporter(sink))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sd(ctx)
+
+	ctx = Identify(ctx, IdentifyOptions{
+		SessionID:   "chat_ws_1",
+		SessionName: "  \t\r\n\x00\u202e  ",
+	})
+	_, _, end := Trace(ctx, "ws_root")
+	end()
+	if err := Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	root := byName(sink, "ws_root")
+	if v, ok := attrString(root.Attributes, attrs.SessionName); ok {
+		t.Errorf("whitespace-only session.name must be omitted, got %q", v)
+	}
+	marker := byName(sink, completionMarkerName)
+	if v, ok := attrString(marker.Attributes, attrs.SessionName); ok {
+		t.Errorf("completion marker must omit empty session.name, got %q", v)
+	}
+}
+
+func TestStartSpan_ExplicitSessionNamePrecedenceAndSanitization(t *testing.T) {
+	ctx := context.Background()
+	sink := tracetest.NewInMemoryExporter()
+	sd, err := Init(ctx, Config{WorkflowName: "wf"}, WithExporter(sink))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sd(ctx)
+
+	identifiedCtx := Identify(ctx, IdentifyOptions{
+		SessionID:   "sess_explicit",
+		SessionName: "Context Session Name",
+	})
+
+	// Explicit attribute on StartSpan wins over Identify context and is sanitized.
+	_, _, endExplicit := StartSpan(
+		identifiedCtx,
+		"explicit_root",
+		attrs.KindWorkflow,
+		attribute.String(attrs.SessionName, "  Explicit\nTitle\u202e nli_1234567890ab  "),
+	)
+	endExplicit()
+
+	// Explicit whitespace-only attribute on StartSpan omits neatlogs.session.name
+	// without falling back to or leaking the raw whitespace value.
+	_, _, endWhitespace := StartSpan(
+		identifiedCtx,
+		"explicit_ws_root",
+		attrs.KindWorkflow,
+		attribute.String(attrs.SessionName, "  \t\x00  "),
+	)
+	endWhitespace()
+
+	// Post-start SetAttributes is also sanitized before export.
+	_, lateSpan, endLate := Trace(ctx, "late_attr_root")
+	lateSpan.SetAttributes(attribute.String(attrs.SessionName, "  Late\tBearer abcdef0123456789  "))
+	endLate()
+
+	if err := Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	explicitRoot := byName(sink, "explicit_root")
+	if v, ok := attrString(explicitRoot.Attributes, attrs.SessionName); !ok || v != "Explicit Title [REDACTED]" {
+		t.Errorf("explicit_root session.name = %q (present %v), want %q", v, ok, "Explicit Title [REDACTED]")
+	}
+
+	wsRoot := byName(sink, "explicit_ws_root")
+	if v, ok := attrString(wsRoot.Attributes, attrs.SessionName); ok {
+		t.Errorf("explicit_ws_root must omit session.name, got %q", v)
+	}
+
+	lateRoot := byName(sink, "late_attr_root")
+	if v, ok := attrString(lateRoot.Attributes, attrs.SessionName); !ok || v != "Late [REDACTED]" {
+		t.Errorf("late_attr_root session.name = %q (present %v), want %q", v, ok, "Late [REDACTED]")
+	}
+}
+
+func TestTrace_NestedIdentifySessionNameResetAndPreservation(t *testing.T) {
+	ctx := context.Background()
+	sink := tracetest.NewInMemoryExporter()
+	sd, err := Init(ctx, Config{WorkflowName: "wf"}, WithExporter(sink))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sd(ctx)
+
+	parentCtx := Identify(ctx, IdentifyOptions{
+		SessionID:   "sess_parent",
+		SessionName: "Parent Session Title",
+		EndUserID:   "user_a",
+	})
+
+	// Nested Identify with EndUserID-only preserves SessionName.
+	endUserCtx := Identify(parentCtx, IdentifyOptions{EndUserID: "user_b"})
+	_, _, endEndUser := Trace(endUserCtx, "end_user_only_root")
+	endEndUser()
+
+	// Nested Identify with same SessionID preserves SessionName.
+	sameSessCtx := Identify(parentCtx, IdentifyOptions{SessionID: "sess_parent"})
+	_, _, endSameSess := Trace(sameSessCtx, "same_session_root")
+	endSameSess()
+
+	// Nested Identify with changed SessionID clears SessionName.
+	childSessCtx := Identify(parentCtx, IdentifyOptions{SessionID: "sess_child"})
+	_, _, endChildSess := Trace(childSessCtx, "changed_session_root")
+	endChildSess()
+
+	// Nested Identify with changed SessionID and explicit SessionName uses the new title.
+	childNamedCtx := Identify(parentCtx, IdentifyOptions{
+		SessionID:   "sess_child_2",
+		SessionName: "Child Session Title",
+	})
+	_, _, endChildNamed := Trace(childNamedCtx, "changed_session_named_root")
+	endChildNamed()
+
+	if err := Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if v, ok := attrString(byName(sink, "end_user_only_root").Attributes, attrs.SessionName); !ok || v != "Parent Session Title" {
+		t.Errorf("end_user_only_root session.name = %q (present %v), want Parent Session Title", v, ok)
+	}
+	if v, ok := attrString(byName(sink, "same_session_root").Attributes, attrs.SessionName); !ok || v != "Parent Session Title" {
+		t.Errorf("same_session_root session.name = %q (present %v), want Parent Session Title", v, ok)
+	}
+	changedRoot := byName(sink, "changed_session_root")
+	if v, _ := attrString(changedRoot.Attributes, attrs.SessionID); v != "sess_child" {
+		t.Errorf("changed_session_root session.id = %q, want sess_child", v)
+	}
+	if v, ok := attrString(changedRoot.Attributes, attrs.SessionName); ok {
+		t.Errorf("changed_session_root must not inherit parent session.name, got %q", v)
+	}
+	if v, ok := attrString(byName(sink, "changed_session_named_root").Attributes, attrs.SessionName); !ok || v != "Child Session Title" {
+		t.Errorf("changed_session_named_root session.name = %q (present %v), want Child Session Title", v, ok)
+	}
+}
+
+func TestIdentityProcessor_PrivateProviderSessionNameRootOnlyAndExplicit(t *testing.T) {
+	ctx := context.Background()
+	sink := tracetest.NewInMemoryExporter()
+	sd, err := Init(ctx, Config{WorkflowName: "wf"}, WithExporter(sink))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sd(ctx)
+
+	ctx = Identify(ctx, IdentifyOptions{
+		SessionID:   "adk_sess",
+		SessionName: "ADK Context Title",
+	})
+
+	global.mu.Lock()
+	tp := global.runtime.provider
+	global.mu.Unlock()
+
+	rootCtx, rootSpan := tp.Tracer("gcp.vertex.agent").Start(ctx, "adk.root")
+	_, childSpan := tp.Tracer("gcp.vertex.agent").Start(rootCtx, "adk.child")
+	childSpan.End()
+	rootSpan.End()
+
+	_, explicitSpan := tp.Tracer("gcp.vertex.agent").Start(
+		ctx,
+		"adk.explicit",
+		trace.WithAttributes(attribute.String(attrs.SessionName, "  Explicit ADK  ")),
+	)
+	explicitSpan.End()
+
+	if err := Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if v, ok := attrString(byName(sink, "adk.root").Attributes, attrs.SessionName); !ok || v != "ADK Context Title" {
+		t.Errorf("adk.root session.name = %q (present %v), want ADK Context Title", v, ok)
+	}
+	if v, ok := attrString(byName(sink, "adk.child").Attributes, attrs.SessionName); ok {
+		t.Errorf("adk.child must not carry session.name, got %q", v)
+	}
+	if v, ok := attrString(byName(sink, "adk.explicit").Attributes, attrs.SessionName); !ok || v != "Explicit ADK" {
+		t.Errorf("adk.explicit session.name = %q (present %v), want Explicit ADK", v, ok)
+	}
+}
+
+func TestMask_ReceivesSanitizedSessionNameAndPropagatesToCompletionMarker(t *testing.T) {
+	sink := tracetest.NewInMemoryExporter()
+	var seenByMask string
+	client, err := NewClient(
+		context.Background(),
+		Config{
+			WorkflowName: "mask-session-name",
+			Mask: func(_ context.Context, data SpanData) (*SpanData, error) {
+				for i := range data.Attributes {
+					if string(data.Attributes[i].Key) == attrs.SessionName {
+						seenByMask = data.Attributes[i].Value.AsString()
+						data.Attributes[i] = attribute.String(attrs.SessionName, "Masked Title")
+					}
+				}
+				return &data, nil
+			},
+		},
+		WithExporter(sink),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Shutdown(context.Background())
+
+	ctx := Identify(client.Context(context.Background()), IdentifyOptions{
+		SessionID:   "sess_mask",
+		SessionName: "Ticket sk-1234567890abcdef",
+	})
+	_, _, end := Trace(ctx, "masked_root")
+	end()
+	if err := client.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	if seenByMask != "Ticket [REDACTED]" {
+		t.Errorf("Mask saw session.name = %q, want pre-sanitized %q", seenByMask, "Ticket [REDACTED]")
+	}
+	if v, ok := attrString(byName(sink, "masked_root").Attributes, attrs.SessionName); !ok || v != "Masked Title" {
+		t.Errorf("masked_root session.name = %q (present %v), want Masked Title", v, ok)
+	}
+	if v, ok := attrString(byName(sink, completionMarkerName).Attributes, attrs.SessionName); !ok || v != "Masked Title" {
+		t.Errorf("completion marker session.name = %q (present %v), want Masked Title", v, ok)
+	}
+}
