@@ -46,23 +46,34 @@ def required_root(module: str) -> str:
     return match.group(1)
 
 
-def plan() -> dict:
+def plan(skip_root: bool = False) -> dict:
+    """Decide which modules to tag, and whether the add-ons need a new root.
+
+    An add-on is tagged only once its go.mod requires the newest root version.
+    Until then `bump` asks for a pull request that updates it. skip_root ignores
+    unreleased root changes, so merging that pull request always releases the
+    add-ons instead of waiting for yet another root version.
+    """
     tags = {name: latest(prefix) for name, prefix in MODULES.items()}
-    release_root = changed(tags["root"][0], *ROOT_PATHS)
+    release_root = not skip_root and changed(tags["root"][0], *ROOT_PATHS)
     root_version = tags["root"][1] if release_root else tags["root"][0]
     result = {"root": {"release": release_root, "version": root_version, "baseline": tags["root"][0]}}
+    bump = False
     for name in ("adk", "genai"):
         baseline, next_version = tags[name]
-        release = changed(baseline, f"contrib/{name}") or required_root(name) != root_version
+        outdated = required_root(name) != root_version
+        bump = bump or outdated
+        release = not outdated and changed(baseline, f"contrib/{name}")
         result[name] = {"release": release, "version": next_version if release else baseline[len(MODULES[name]):],
-                        "baseline": baseline, "root_dependency": root_version}
+                        "baseline": baseline}
+    result["bump"] = bump
     result["action"] = "publish" if any(result[name]["release"] for name in MODULES) else "skip"
     return result
 
 
 if __name__ == "__main__":
     try:
-        print(json.dumps(plan(), sort_keys=True))
+        print(json.dumps(plan(skip_root="--skip-root" in sys.argv[1:]), sort_keys=True))
     except (ValueError, RuntimeError, subprocess.CalledProcessError, OSError) as error:
         print(f"daily Go release planning failed: {error}", file=sys.stderr)
         sys.exit(1)
