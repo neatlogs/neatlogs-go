@@ -50,10 +50,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # A merge finishes the add-on release it approved; root changes wait
-          # for the daily run.
+          # A merge finishes the add-on release it approved, on the root version
+          # it names. Newer root changes and versions wait for the daily run.
           args=()
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then args+=(--skip-root); fi
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then args+=(--merged); fi
           python3 scripts/release/weekly.py "${args[@]}" | tee "$RUNNER_TEMP/release-plan.json"
           for field in action bump root.release root.version adk.release adk.version genai.release genai.version; do
             key=${field//./_}

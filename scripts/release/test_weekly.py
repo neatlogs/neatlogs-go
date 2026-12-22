@@ -75,7 +75,7 @@ class PlanTest(unittest.TestCase):
         self.tag("v0.1.1")
         self.require_root("v0.1.1")
         self.commit("add-ons on v0.1.1")
-        self.assertEqual(self.plan("--skip-root"), ("publish", False, {"adk": "v0.2.1", "genai": "v0.3.1"}))
+        self.assertEqual(self.plan("--merged"), ("publish", False, {"adk": "v0.2.1", "genai": "v0.3.1"}))
 
     def test_newer_root_changes_do_not_hold_back_a_merged_pull_request(self):
         self.write("neatlogs.go", "package neatlogs // changed\n")
@@ -84,7 +84,7 @@ class PlanTest(unittest.TestCase):
         self.write("neatlogs.go", "package neatlogs // changed again\n")
         self.require_root("v0.1.1")
         self.commit("add-ons on v0.1.1, with more root changes")
-        self.assertEqual(self.plan("--skip-root"), ("publish", False, {"adk": "v0.2.1", "genai": "v0.3.1"}))
+        self.assertEqual(self.plan("--merged"), ("publish", False, {"adk": "v0.2.1", "genai": "v0.3.1"}))
         self.assertEqual(self.plan(), ("publish", True, {"root": "v0.1.2"}))
 
     def test_addon_only_change_releases_that_addon(self):
@@ -98,7 +98,36 @@ class PlanTest(unittest.TestCase):
         self.tag("v0.1.1")
         self.require_root("v0.1.1", modules=("adk",))
         self.commit("only adk on v0.1.1")
-        self.assertEqual(self.plan("--skip-root"), ("publish", True, {"adk": "v0.2.1"}))
+        self.assertEqual(self.plan("--merged"), ("publish", False, {"adk": "v0.2.1"}))
+        self.assertEqual(self.plan(), ("publish", True, {"adk": "v0.2.1"}))
+
+    def test_a_newer_root_tag_does_not_hold_back_a_merged_pull_request(self):
+        self.write("neatlogs.go", "package neatlogs // changed\n")
+        self.commit("root change")
+        self.tag("v0.1.1")
+        self.write("neatlogs.go", "package neatlogs // changed again\n")
+        self.commit("another root change")
+        self.tag("v0.1.2")
+        self.require_root("v0.1.1")
+        self.commit("add-ons on v0.1.1, approved before v0.1.2 was tagged")
+        self.assertEqual(self.plan("--merged"), ("publish", False, {"adk": "v0.2.1", "genai": "v0.3.1"}))
+        self.tag("contrib/adk/v0.2.1", "contrib/genai/v0.3.1")
+        self.assertEqual(self.plan(), ("skip", True, {}))
+
+    def test_a_merge_does_not_release_an_addon_it_did_not_update(self):
+        self.write("neatlogs.go", "package neatlogs // changed\n")
+        self.write("contrib/genai/genai.go", "package genai // may need v0.1.1\n")
+        self.commit("root and genai change")
+        self.tag("v0.1.1")
+        self.require_root("v0.1.1", modules=("adk",))
+        self.commit("only adk on v0.1.1")
+        self.assertEqual(self.plan("--merged"), ("publish", False, {"adk": "v0.2.1"}))
+
+    def test_refuses_a_root_version_that_was_never_released(self):
+        self.require_root("v0.1.9")
+        self.commit("add-ons on a missing root")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.plan("--merged")
 
 
 if __name__ == "__main__":

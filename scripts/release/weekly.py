@@ -46,24 +46,32 @@ def required_root(module: str) -> str:
     return match.group(1)
 
 
-def plan(skip_root: bool = False) -> dict:
+def plan(merged: bool = False) -> dict:
     """Decide which modules to tag, and whether the add-ons need a new root.
 
-    An add-on is tagged only once its go.mod requires the newest root version.
-    Until then `bump` asks for a pull request that updates it. skip_root ignores
-    unreleased root changes, so merging that pull request always releases the
-    add-ons instead of waiting for yet another root version.
+    The daily run tags an add-on only once its go.mod requires the newest root
+    version. Until then `bump` asks for a pull request that updates it.
+
+    `merged` finishes the add-on release that a merge just approved, on the root
+    version its go.mod names. A newer root, tagged or not, waits for the daily
+    run, so it can never hold back a release that was already approved.
     """
     tags = {name: latest(prefix) for name, prefix in MODULES.items()}
-    release_root = not skip_root and changed(tags["root"][0], *ROOT_PATHS)
+    release_root = not merged and changed(tags["root"][0], *ROOT_PATHS)
     root_version = tags["root"][1] if release_root else tags["root"][0]
     result = {"root": {"release": release_root, "version": root_version, "baseline": tags["root"][0]}}
     bump = False
     for name in ("adk", "genai"):
         baseline, next_version = tags[name]
-        outdated = required_root(name) != root_version
-        bump = bump or outdated
-        release = not outdated and changed(baseline, f"contrib/{name}")
+        required = required_root(name)
+        if merged and changed(baseline, f"contrib/{name}/go.mod"):
+            # Fails unless that root is a released version from main.
+            git("merge-base", "--is-ancestor", f"refs/tags/{required}", "HEAD")
+            current = True
+        else:
+            current = required == root_version
+        bump = bump or not (merged or current)
+        release = current and changed(baseline, f"contrib/{name}")
         result[name] = {"release": release, "version": next_version if release else baseline[len(MODULES[name]):],
                         "baseline": baseline}
     result["bump"] = bump
@@ -73,7 +81,7 @@ def plan(skip_root: bool = False) -> dict:
 
 if __name__ == "__main__":
     try:
-        print(json.dumps(plan(skip_root="--skip-root" in sys.argv[1:]), sort_keys=True))
+        print(json.dumps(plan(merged="--merged" in sys.argv[1:]), sort_keys=True))
     except (ValueError, RuntimeError, subprocess.CalledProcessError, OSError) as error:
         print(f"daily Go release planning failed: {error}", file=sys.stderr)
         sys.exit(1)
