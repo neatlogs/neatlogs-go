@@ -124,13 +124,13 @@ func Identify(ctx context.Context, opts IdentifyOptions) context.Context {
 }
 
 // sanitizeSessionName cleans a session title fail-open in a single linear pass:
-// streams UTF-8 runes up to a bounded raw DoS ceiling, strips invalid UTF-8 and
-// ASCII/C1/Bidi/zero-width control runes, collapses whitespace runs on the fly
-// into a bounded pre-scrubbing rune buffer (extending through boundary-straddling
-// tokens so secrets are never truncated below their match patterns), scrubs
-// high-confidence secret tokens with linear-time RE2 regexes before applying
-// the final 255-rune cap and trimming. Returns "" when empty so callers omit
-// the attribute.
+// streams UTF-8 runes up to a bounded raw DoS ceiling, strips invalid UTF-8,
+// ASCII/C1 control, and Unicode format (Cf) runes, collapses whitespace runs on
+// the fly into a bounded pre-scrubbing rune buffer (extending through
+// boundary-straddling tokens so secrets are never truncated below their match
+// patterns), scrubs high-confidence secret tokens with linear-time RE2 regexes
+// before applying the final 255-rune cap and trimming. Returns "" when empty so
+// callers omit the attribute.
 func sanitizeSessionName(raw string) string {
 	if raw == "" {
 		return ""
@@ -276,22 +276,10 @@ func isStrippedSessionNameControl(r rune) bool {
 		return true
 	case r >= 0x80 && r <= 0x9F:
 		return true
-	case r == 0x00AD:
-		return true
-	case r == 0x061C:
-		return true
-	case r >= 0x200B && r <= 0x200F:
-		return true
-	case r >= 0x202A && r <= 0x202E:
-		return true
-	case r == 0x2060:
-		return true
-	case r >= 0x2066 && r <= 0x2069:
-		return true
-	case r == 0xFEFF:
-		return true
-	default:
+	case r < 0x80:
 		return false
+	default:
+		return unicode.Is(unicode.Cf, r)
 	}
 }
 

@@ -66,6 +66,83 @@ func TestManualSpansCaptureCallerSource(t *testing.T) {
 	if line, _ := attrInt(override, "neatlogs.code.line.number"); line != 72 {
 		t.Errorf("explicit source line = %d, want 72", line)
 	}
+	if fn, _ := attrString(override, "neatlogs.code.function.name"); fn != "TestManualSpansCaptureCallerSource" {
+		t.Errorf("override source function = %q, want TestManualSpansCaptureCallerSource", fn)
+	}
+	if ns, _ := attrString(override, "neatlogs.code.namespace"); ns != "github.com/neatlogs/neatlogs-go" {
+		t.Errorf("override source namespace = %q, want github.com/neatlogs/neatlogs-go", ns)
+	}
+
+	t.Run("partial file path overrides preserve non-overridden inferred code location", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			explicitKey string
+			exportedKey string
+			pathValue   string
+			expectNoNL  bool
+		}{
+			{
+				name:        "neatlogs.code.file.path",
+				explicitKey: codeFilePathKey,
+				exportedKey: codeFilePathKey,
+				pathValue:   "mapped/neatlogs.go",
+			},
+			{
+				name:        "code.file.path",
+				explicitKey: "code.file.path",
+				exportedKey: codeFilePathKey,
+				pathValue:   "mapped/otel.go",
+			},
+			{
+				name:        "code.filepath",
+				explicitKey: "code.filepath",
+				exportedKey: "code.filepath",
+				pathValue:   "mapped/legacy.go",
+				expectNoNL:  true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				subSink := tracetest.NewInMemoryExporter()
+				subClient, err := NewClient(context.Background(), Config{WorkflowName: "code-location-partial"}, WithExporter(subSink))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer subClient.Shutdown(context.Background())
+
+				pc, _, line, _ := runtime.Caller(0)
+				_, _, end := StartSpan(subClient.Context(context.Background()), "partial", attrs.KindTool,
+					attribute.String(tc.explicitKey, tc.pathValue),
+				)
+				end()
+				if err := subClient.Flush(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+
+				wantNS, wantFn := splitFunction(runtime.FuncForPC(pc).Name())
+				got := byName(subSink, "partial").Attributes
+				if gotPath, ok := attrString(got, tc.exportedKey); !ok || gotPath != tc.pathValue {
+					t.Errorf("%s = %q (present %v), want %q", tc.exportedKey, gotPath, ok, tc.pathValue)
+				}
+				if tc.expectNoNL {
+					if inferredPath, ok := attrString(got, codeFilePathKey); ok {
+						t.Errorf("unexpected inferred %s = %q alongside explicit %s", codeFilePathKey, inferredPath, tc.explicitKey)
+					}
+				}
+				if revision, ok := attrString(got, codeFileRevisionKey); ok {
+					t.Errorf("explicit %s must omit %s, got %q", tc.explicitKey, codeFileRevisionKey, revision)
+				}
+				if gotLine, ok := attrInt(got, "neatlogs.code.line.number"); !ok || gotLine != int64(line+1) {
+					t.Errorf("neatlogs.code.line.number = %d (present %v), want %d", gotLine, ok, line+1)
+				}
+				if gotFn, ok := attrString(got, "neatlogs.code.function.name"); !ok || gotFn != wantFn {
+					t.Errorf("neatlogs.code.function.name = %q (present %v), want %q", gotFn, ok, wantFn)
+				}
+				if gotNS, ok := attrString(got, "neatlogs.code.namespace"); !ok || gotNS != wantNS {
+					t.Errorf("neatlogs.code.namespace = %q (present %v), want %q", gotNS, ok, wantNS)
+				}
+			})
+		}
+	})
 }
 
 func TestStartSpanRejectsHTTPKind(t *testing.T) {
@@ -80,37 +157,111 @@ func TestStartSpanRejectsHTTPKind(t *testing.T) {
 }
 
 func TestStartSpanPreservesCallerAttributesAtLimit(t *testing.T) {
-	t.Setenv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "3")
-	ctx := context.Background()
-	sink := tracetest.NewInMemoryExporter()
-	client, err := NewClient(ctx, Config{WorkflowName: "code-location"}, WithExporter(sink))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Shutdown(ctx)
-
-	_, _, end := StartSpan(client.Context(ctx), "limited", attrs.KindTool,
-		attribute.String("neatlogs.test.attribute", "keep"),
-		attribute.String("code.file.path", "mapped/tool.go"),
-	)
-	end()
-	if err := client.Flush(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	exported := byName(sink, "limited").Attributes
-	for key, want := range map[string]string{
-		attrs.SpanKind:            attrs.KindTool,
-		"neatlogs.test.attribute": "keep",
-		"neatlogs.code.file.path": "mapped/tool.go",
-	} {
-		if value, _ := attrString(exported, key); value != want {
-			t.Errorf("%s = %q, want %q", key, value, want)
+	t.Run("with file path override", func(t *testing.T) {
+		t.Setenv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "3")
+		ctx := context.Background()
+		sink := tracetest.NewInMemoryExporter()
+		client, err := NewClient(ctx, Config{WorkflowName: "code-location"}, WithExporter(sink))
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	if _, found := attrInt(exported, "neatlogs.code.line.number"); found {
-		t.Error("inferred code line must not take a slot from a caller attribute")
-	}
+		defer client.Shutdown(ctx)
+
+		_, _, end := StartSpan(client.Context(ctx), "limited", attrs.KindTool,
+			attribute.String("neatlogs.test.attribute", "keep"),
+			attribute.String("code.file.path", "mapped/tool.go"),
+		)
+		end()
+		if err := client.Flush(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		exported := byName(sink, "limited").Attributes
+		for key, want := range map[string]string{
+			attrs.SpanKind:            attrs.KindTool,
+			"neatlogs.test.attribute": "keep",
+			"neatlogs.code.file.path": "mapped/tool.go",
+		} {
+			if value, _ := attrString(exported, key); value != want {
+				t.Errorf("%s = %q, want %q", key, value, want)
+			}
+		}
+		if _, found := attrInt(exported, "neatlogs.code.line.number"); found {
+			t.Error("inferred code line must not take a slot from a caller attribute")
+		}
+	})
+
+	t.Run("without file path override", func(t *testing.T) {
+		t.Setenv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "3")
+		t.Setenv("NEATLOGS_CAPTURE_CODE_LOCATION", "true")
+		ctx := context.Background()
+		sink := tracetest.NewInMemoryExporter()
+		client, err := NewClient(ctx, Config{WorkflowName: "code-location-no-override"}, WithExporter(sink))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Shutdown(ctx)
+
+		_, _, end := StartSpan(client.Context(ctx), "limited_no_path", attrs.KindTool,
+			attribute.String("neatlogs.test.attribute", "keep"),
+			attribute.String("neatlogs.test.second", "keep-second"),
+		)
+		end()
+		if err := client.Flush(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		exported := byName(sink, "limited_no_path").Attributes
+		for key, want := range map[string]string{
+			attrs.SpanKind:            attrs.KindTool,
+			"neatlogs.test.attribute": "keep",
+			"neatlogs.test.second":    "keep-second",
+		} {
+			if value, ok := attrString(exported, key); !ok || value != want {
+				t.Errorf("%s = %q (present %v), want %q", key, value, ok, want)
+			}
+		}
+		for _, kv := range exported {
+			if strings.HasPrefix(string(kv.Key), "neatlogs.code.") {
+				t.Errorf("inferred %s took a slot from caller attributes at limit", kv.Key)
+			}
+		}
+	})
+
+	t.Run("without file path override uses spare slot when available", func(t *testing.T) {
+		t.Setenv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "4")
+		t.Setenv("NEATLOGS_CAPTURE_CODE_LOCATION", "true")
+		ctx := context.Background()
+		sink := tracetest.NewInMemoryExporter()
+		client, err := NewClient(ctx, Config{WorkflowName: "code-location-spare-slot"}, WithExporter(sink))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Shutdown(ctx)
+
+		_, _, end := StartSpan(client.Context(ctx), "spare_slot_no_path", attrs.KindTool,
+			attribute.String("neatlogs.test.attribute", "keep"),
+			attribute.String("neatlogs.test.second", "keep-second"),
+		)
+		end()
+		if err := client.Flush(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		exported := byName(sink, "spare_slot_no_path").Attributes
+		for key, want := range map[string]string{
+			attrs.SpanKind:            attrs.KindTool,
+			"neatlogs.test.attribute": "keep",
+			"neatlogs.test.second":    "keep-second",
+		} {
+			if value, ok := attrString(exported, key); !ok || value != want {
+				t.Errorf("%s = %q (present %v), want %q", key, value, ok, want)
+			}
+		}
+		if filePath, ok := attrString(exported, codeFilePathKey); !ok || filepath.Base(filePath) != "trace_test.go" {
+			t.Errorf("expected 4th spare slot to carry inferred %s, got %q (present %v)", codeFilePathKey, filePath, ok)
+		}
+	})
 }
 
 func TestExporterDropsInjectedHTTPSpanAndCompletionMarker(t *testing.T) {

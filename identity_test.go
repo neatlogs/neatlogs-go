@@ -54,6 +54,16 @@ func TestSanitizeSessionName_ControlsAndWhitespace(t *testing.T) {
 			in:   "Fix\x00Bug\x1b[31mNow\x7f",
 			want: "FixBug[31mNow",
 		},
+		{
+			name: "strip unicode Cf format characters while preserving Mn combining marks",
+			in:   "Cafe\u0301\u2061\u2062\u2063\u2064 \u180eResume\u0301\ufff9\ufffa\ufffb\U000e0001\U000e0020\U000e007f",
+			want: "Cafe\u0301 Resume\u0301",
+		},
+		{
+			name: "unicode Cf format characters only reduce to empty",
+			in:   "\u180e\u2061\u2062\u2063\u2064\ufff9\ufffa\ufffb\U000e0001\U000e0061\U000e007f",
+			want: "",
+		},
 	}
 
 	for _, tc := range tests {
@@ -336,6 +346,11 @@ func TestSanitizeSessionName_SecretScrubbing(t *testing.T) {
 			name: "zero-width space U+200B inside secret does not evade scrubber",
 			in:   "Key sk-\u200b1234567890abcdef and nli_\u200b1234567890ab and ASIA\u200b0123456789ABCDEF",
 			want: "Key [REDACTED] and [REDACTED] and [REDACTED]",
+		},
+		{
+			name: "unicode Cf format characters inside secrets do not evade scrubber",
+			in:   "Keys sk-\u2061123456\u20627890ab\u2063cd\u2064ef and nli_\u180e123456\ufff97890\ufffaab\ufffb and AKIA\U000e00010123456789\U000e007fABCDEF",
+			want: "Keys [REDACTED] and [REDACTED] and [REDACTED]",
 		},
 		{
 			name: "non-secret word containing sk- is not falsely redacted",

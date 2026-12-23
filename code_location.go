@@ -351,17 +351,17 @@ func (p *codeProvenanceProcessor) OnStart(parent context.Context, s sdktrace.Rea
 	if s == nil || !p.captureCallSite || s.Name() == completionMarkerName {
 		return
 	}
-	for _, kv := range s.Attributes() {
-		switch kv.Key {
-		case codeFilePathKey, "code.file.path", "code.filepath":
-			return
-		}
-	}
 	if inferred, ok := manualCodeLocationFromContext(parent); ok {
 		if len(inferred) > 0 {
 			s.SetAttributes(inferred...)
 		}
 		return
+	}
+	for _, kv := range s.Attributes() {
+		switch kv.Key {
+		case codeFilePathKey, "code.file.path", "code.filepath":
+			return
+		}
 	}
 	if site := applicationCallSite(); len(site) > 0 {
 		s.SetAttributes(site...)
