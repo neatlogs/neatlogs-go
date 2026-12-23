@@ -116,10 +116,11 @@ func (q *deliveryQueue) release(count int) {
 // overflow. Slots cover all ended-but-not-yet-attempted spans, including the
 // processor's in-progress batch.
 type boundedSpanProcessor struct {
-	next    sdktrace.SpanProcessor
-	queue   *deliveryQueue
-	media   *internalmedia.Store
-	stopped atomic.Bool
+	next            sdktrace.SpanProcessor
+	queue           *deliveryQueue
+	media           *internalmedia.Store
+	contextSessions *contextSessionStore
+	stopped         atomic.Bool
 }
 
 func (p *boundedSpanProcessor) OnStart(ctx context.Context, span sdktrace.ReadWriteSpan) {
@@ -133,6 +134,7 @@ func (p *boundedSpanProcessor) OnEnd(span sdktrace.ReadOnlySpan) {
 	if p.stopped.Load() || span == nil || span.SpanContext().TraceFlags()&trace.FlagsSampled == 0 {
 		if span != nil {
 			internalmedia.DiscardSpan(span.SpanContext())
+			p.contextSessions.delete(span.SpanContext())
 		}
 		return
 	}
@@ -141,6 +143,7 @@ func (p *boundedSpanProcessor) OnEnd(span sdktrace.ReadOnlySpan) {
 		return
 	}
 	internalmedia.DiscardSpan(span.SpanContext())
+	p.contextSessions.delete(span.SpanContext())
 }
 
 func (p *boundedSpanProcessor) ForceFlush(ctx context.Context) error {
@@ -149,7 +152,9 @@ func (p *boundedSpanProcessor) ForceFlush(ctx context.Context) error {
 
 func (p *boundedSpanProcessor) Shutdown(ctx context.Context) error {
 	p.stopped.Store(true)
-	return p.next.Shutdown(ctx)
+	err := p.next.Shutdown(ctx)
+	p.contextSessions.close()
+	return err
 }
 
 // GetDeliveryDiagnostics returns counters for the Client bound to ctx, or the

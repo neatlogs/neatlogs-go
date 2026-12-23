@@ -98,7 +98,9 @@ func startTypedSpan(
 		return startNoopSpan(ctx, name)
 	}
 	startAttributes := append([]attribute.KeyValue{attribute.String(attrs.SpanKind, kind)}, attributes...)
-	// Keep the kind and caller attributes first so inferred fields use only spare slots.
+	var inferredCodeLocation []attribute.KeyValue
+	// Keep the kind, caller attributes, and Identify(ctx) root identity ahead of
+	// inferred code-location fields so inferred fields use only spare slots.
 	for _, inferred := range manualSpanCodeLocation() {
 		key := inferred.Key
 		if key == codeFileRevisionKey {
@@ -106,10 +108,14 @@ func startTypedSpan(
 		}
 		otelKey := attribute.Key(strings.TrimPrefix(string(key), "neatlogs."))
 		if !slices.ContainsFunc(attributes, func(explicit attribute.KeyValue) bool {
-			return explicit.Key == key || explicit.Key == otelKey
+			return explicit.Key == key || explicit.Key == otelKey || (key == codeFilePathKey && explicit.Key == "code.filepath")
 		}) {
-			startAttributes = append(startAttributes, inferred)
+			inferredCodeLocation = append(inferredCodeLocation, inferred)
 		}
 	}
-	return startSpanForContext(ctx, name, trace.WithAttributes(startAttributes...))
+	return startSpanForContext(
+		withManualCodeLocation(ctx, inferredCodeLocation),
+		name,
+		trace.WithAttributes(startAttributes...),
+	)
 }

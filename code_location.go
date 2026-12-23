@@ -295,8 +295,50 @@ func codeLocationCaptureEnabled() bool {
 	return true
 }
 
+type manualCodeLocationKey struct{}
+
+type manualCodeLocationValue struct {
+	attrs []attribute.KeyValue
+}
+
+type manualCodeLocationContext struct {
+	context.Context
+	attrs []attribute.KeyValue
+}
+
+func (c *manualCodeLocationContext) Value(key any) any {
+	if key == (manualCodeLocationKey{}) {
+		return manualCodeLocationValue{attrs: c.attrs}
+	}
+	return c.Context.Value(key)
+}
+
+func withManualCodeLocation(ctx context.Context, attrs []attribute.KeyValue) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return &manualCodeLocationContext{Context: ctx, attrs: attrs}
+}
+
+func withoutManualCodeLocation(ctx context.Context) context.Context {
+	if wrapped, ok := ctx.(*manualCodeLocationContext); ok {
+		return wrapped.Context
+	}
+	return ctx
+}
+
+func manualCodeLocationFromContext(ctx context.Context) ([]attribute.KeyValue, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	value, ok := ctx.Value(manualCodeLocationKey{}).(manualCodeLocationValue)
+	return value.attrs, ok
+}
+
 // codeProvenanceProcessor records where application code started each
-// auto-captured span.
+// auto-captured or manual span. Registered after identityProcessor so
+// Identify(ctx) root attributes claim span attribute slots ahead of inferred
+// code-location fields.
 type codeProvenanceProcessor struct {
 	captureCallSite bool
 }
@@ -305,8 +347,14 @@ func newCodeProvenanceProcessor() *codeProvenanceProcessor {
 	return &codeProvenanceProcessor{captureCallSite: codeLocationCaptureEnabled()}
 }
 
-func (p *codeProvenanceProcessor) OnStart(_ context.Context, s sdktrace.ReadWriteSpan) {
-	if !p.captureCallSite || s.Name() == completionMarkerName {
+func (p *codeProvenanceProcessor) OnStart(parent context.Context, s sdktrace.ReadWriteSpan) {
+	if s == nil || !p.captureCallSite || s.Name() == completionMarkerName {
+		return
+	}
+	if inferred, ok := manualCodeLocationFromContext(parent); ok {
+		if len(inferred) > 0 {
+			s.SetAttributes(inferred...)
+		}
 		return
 	}
 	for _, kv := range s.Attributes() {

@@ -471,6 +471,7 @@ func buildSDKRuntime(ctx context.Context, cfg Config, io initOptions) (*sdkRunti
 	)
 
 	var mediaStore *internalmedia.Store
+	var contextSessions *contextSessionStore
 	var captures *doctorCaptureStore
 	tpOpts = append(tpOpts, sdktrace.WithSpanProcessor(datasetCaptures))
 	if io.doctorProbe {
@@ -488,6 +489,7 @@ func buildSDKRuntime(ctx context.Context, cfg Config, io initOptions) (*sdkRunti
 		// completion processor is registered below, after this exporter/root
 		// path, so an ending root is queued before its completion marker.
 		delivery := &deliveryDiagnostics{}
+		contextSessions = newContextSessionStore()
 		var uploads uploadAuthority
 		if uploadsEnabled {
 			uploads = newHTTPUploadAuthority(base, apiKey)
@@ -504,6 +506,7 @@ func buildSDKRuntime(ctx context.Context, cfg Config, io initOptions) (*sdkRunti
 				resource: spanResource,
 				next:     byteLimited, mapper: attributes.Default(), mask: cfg.Mask,
 				delivery: delivery, uploads: uploads, captures: captures, release: queue.release, datasetCaptures: datasetCaptures,
+				contextSessions:       contextSessions,
 				emitCompletionMarkers: true,
 			},
 			sdktrace.WithMaxQueueSize(defaultMaxQueueSize),
@@ -512,7 +515,7 @@ func buildSDKRuntime(ctx context.Context, cfg Config, io initOptions) (*sdkRunti
 		)
 		byteLimited.uploads = uploads
 		tpOpts = append(tpOpts, sdktrace.WithSpanProcessor(&boundedSpanProcessor{
-			next: batchProcessor, queue: queue, media: mediaStore,
+			next: batchProcessor, queue: queue, media: mediaStore, contextSessions: contextSessions,
 		}))
 		io.delivery = delivery
 	}
@@ -520,9 +523,10 @@ func buildSDKRuntime(ctx context.Context, cfg Config, io initOptions) (*sdkRunti
 	tp := sdktrace.NewTracerProvider(tpOpts...)
 	lifecycle := newActiveSpanRegistry()
 	tp.RegisterSpanProcessor(lifecycle)
-	tp.RegisterSpanProcessor(&identityProcessor{})
+	tp.RegisterSpanProcessor(&identityProcessor{contextSessions: contextSessions})
 	tp.RegisterSpanProcessor(newCodeProvenanceProcessor())
 	runtime := newSDKRuntime(tp, lifecycle, resolvedWorkflowNameFrom(cfg), io.delivery, mediaStore, captures)
+	runtime.contextSessions = contextSessions
 	runtime.datasetCaptures = datasetCaptures
 	runtime.datasetCaptureEnabled = !disable && sampleRate == 1
 	return runtime, base, !disable, nil

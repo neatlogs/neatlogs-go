@@ -79,3 +79,39 @@ func TestTurningCaptureOffCoversTrace(t *testing.T) {
 		}
 	}
 }
+
+func TestProviderSpanUnderManualTraceRecordsOwnCallSite(t *testing.T) {
+	ctx := context.Background()
+	sink := tracetest.NewInMemoryExporter()
+	client, err := neatlogs.NewClient(ctx, neatlogs.Config{WorkflowName: "callsite"}, neatlogs.WithExporter(sink))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Shutdown(ctx)
+
+	ctx = client.Context(ctx)
+	_, _, rootLine, _ := runtime.Caller(0)
+	rootCtx, _, endRoot := neatlogs.Trace(ctx, "manual_root")
+	_, _, providerLine, _ := runtime.Caller(0)
+	_, _, endProvider := neatlogs.StartProviderSpan(rootCtx, "generate_content", "llm")
+	endProvider()
+	endRoot()
+	if err := client.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	gotLines := map[string]int64{}
+	for _, span := range sink.GetSpans() {
+		for _, kv := range span.Attributes {
+			if string(kv.Key) == "neatlogs.code.line.number" {
+				gotLines[span.Name] = kv.Value.AsInt64()
+			}
+		}
+	}
+	if got := gotLines["manual_root"]; got != int64(rootLine+1) {
+		t.Fatalf("manual_root neatlogs.code.line.number = %d, want %d", got, rootLine+1)
+	}
+	if got := gotLines["generate_content"]; got != int64(providerLine+1) {
+		t.Fatalf("generate_content neatlogs.code.line.number = %d, want %d", got, providerLine+1)
+	}
+}

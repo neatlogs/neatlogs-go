@@ -39,6 +39,7 @@ type normalizingExporter struct {
 	uploads               uploadAuthority
 	captures              *doctorCaptureStore
 	datasetCaptures       *datasetCaptureRegistry
+	contextSessions       *contextSessionStore
 	release               func(int)
 	emitCompletionMarkers bool
 	maskOnce              sync.Once
@@ -75,6 +76,7 @@ func (e *normalizingExporter) ExportSpans(ctx context.Context, spans []trace.Rea
 		}
 		if isHTTPReadOnlySpan(s) {
 			internalmedia.DiscardSpan(s.SpanContext())
+			e.contextSessions.delete(s.SpanContext())
 			continue
 		}
 		stub := tracetest.SpanStubFromReadOnlySpan(s)
@@ -82,6 +84,8 @@ func (e *normalizingExporter) ExportSpans(ctx context.Context, spans []trace.Rea
 			stub.Resource = e.resource
 		}
 		stub.Attributes = e.mapper.Normalize(stub.Attributes)
+		stub.Attributes = e.reconcileContextSessionName(stub)
+		stub.Attributes = sanitizeSessionNameAttributes(stub.Attributes)
 		stub.Attributes = computeOperationalMetrics(stub, stub.Attributes)
 		stubs = append(stubs, stub)
 		if err := ctx.Err(); err != nil {
@@ -114,6 +118,7 @@ func (e *normalizingExporter) ExportSpans(ctx context.Context, spans []trace.Rea
 				continue
 			}
 			applySpanData(&stubs[index], result)
+			stubs[index].Attributes = sanitizeSessionNameAttributes(stubs[index].Attributes)
 			if isHTTPSpanAttributes(
 				stubs[index].Attributes,
 				stubs[index].SpanKind,
@@ -219,6 +224,7 @@ func completionMarkerStub(root spanStub) spanStub {
 	}
 	identityKeys := map[attribute.Key]struct{}{
 		attribute.Key(attributes.SessionID):          {},
+		attribute.Key(attributes.SessionName):        {},
 		attribute.Key(attributes.SessionParentID):    {},
 		attribute.Key(attributes.SessionFeatureName): {},
 		attribute.Key(attributes.SessionEntryPoint):  {},
@@ -266,10 +272,12 @@ func (e *normalizingExporter) discardAndRecord(spans []trace.ReadOnlySpan, stubs
 	for _, span := range spans {
 		if span != nil {
 			internalmedia.DiscardSpan(span.SpanContext())
+			e.contextSessions.delete(span.SpanContext())
 		}
 	}
 	for index := range stubs {
 		internalmedia.DiscardSpan(stubs[index].SpanContext)
+		e.contextSessions.delete(stubs[index].SpanContext)
 	}
 	e.recordFailure(len(spans) + len(stubs))
 }
@@ -339,5 +347,117 @@ func callMaskSafely(mask MaskFunc, ctx context.Context, data SpanData) (masked *
 }
 
 func (e *normalizingExporter) Shutdown(ctx context.Context) error {
+	e.contextSessions.clear()
 	return e.next.Shutdown(ctx)
+}
+
+// reconcileContextSessionName consumes the out-of-band context session snapshot
+// recorded by identityProcessor.OnStart, drops a context-inherited
+// neatlogs.session.name when the root span's post-normalization
+// neatlogs.session.id no longer matches the context session ID and
+// neatlogs.session.name was not explicitly changed, and defensively strips any
+// caller-supplied internal session markers.
+func (e *normalizingExporter) reconcileContextSessionName(stub spanStub) []attribute.KeyValue {
+	snap, hasSnapshot := e.contextSessions.take(stub.SpanContext)
+
+	var (
+		hasInternalMarker  bool
+		hasPostSessionID   bool
+		postSessionIDVal   attribute.Value
+		hasPostSessionName bool
+		postSessionNameVal attribute.Value
+	)
+	for _, kv := range stub.Attributes {
+		switch string(kv.Key) {
+		case internalContextSessionIDKey, internalContextSessionNameKey:
+			hasInternalMarker = true
+		case attributes.SessionID:
+			hasPostSessionID = true
+			postSessionIDVal = kv.Value
+		case attributes.SessionName:
+			hasPostSessionName = true
+			postSessionNameVal = kv.Value
+		}
+	}
+
+	dropContextSessionName := false
+	if hasSnapshot && !stub.Parent.IsValid() {
+		sessionIDMatches := false
+		if !hasPostSessionID {
+			sessionIDMatches = snap.sessionID == ""
+		} else if postSessionIDVal.Type() == attribute.STRING {
+			sessionIDMatches = postSessionIDVal.AsString() == snap.sessionID
+		}
+		if !sessionIDMatches && hasPostSessionName &&
+			postSessionNameVal.Type() == attribute.STRING &&
+			postSessionNameVal.AsString() == snap.sessionName {
+			dropContextSessionName = true
+		}
+	}
+
+	if !hasInternalMarker && !dropContextSessionName {
+		return stub.Attributes
+	}
+
+	filtered := make([]attribute.KeyValue, 0, len(stub.Attributes))
+	for _, kv := range stub.Attributes {
+		key := string(kv.Key)
+		if key == internalContextSessionIDKey || key == internalContextSessionNameKey {
+			continue
+		}
+		if dropContextSessionName && key == attributes.SessionName {
+			continue
+		}
+		filtered = append(filtered, kv)
+	}
+	return filtered
+}
+
+// sanitizeSessionNameAttributes enforces fail-open sanitization and
+// deduplication of neatlogs.session.name at the exporter boundary (last value
+// wins, omitted when empty or non-string) and strips any stray internal session
+// markers so invalid explicit, post-start, or Mask-mutated attributes are
+// handled cleanly before completion markers and OTLP export.
+func sanitizeSessionNameAttributes(kvs []attribute.KeyValue) []attribute.KeyValue {
+	nameCount := 0
+	lastNameIdx := -1
+	hasInternal := false
+	for i, kv := range kvs {
+		switch string(kv.Key) {
+		case attributes.SessionName:
+			nameCount++
+			lastNameIdx = i
+		case internalContextSessionIDKey, internalContextSessionNameKey:
+			hasInternal = true
+		}
+	}
+	if nameCount == 0 && !hasInternal {
+		return kvs
+	}
+
+	sanitized := ""
+	if lastNameIdx >= 0 {
+		lastVal := kvs[lastNameIdx].Value
+		if lastVal.Type() == attribute.STRING {
+			sanitized = sanitizeSessionName(lastVal.AsString())
+		}
+		if nameCount == 1 && !hasInternal && sanitized != "" && lastVal.AsString() == sanitized {
+			return kvs
+		}
+	}
+
+	filtered := make([]attribute.KeyValue, 0, len(kvs))
+	for i, kv := range kvs {
+		switch string(kv.Key) {
+		case internalContextSessionIDKey, internalContextSessionNameKey:
+			continue
+		case attributes.SessionName:
+			if i == lastNameIdx && sanitized != "" {
+				filtered = append(filtered, attribute.String(attributes.SessionName, sanitized))
+			}
+			continue
+		}
+		filtered = append(filtered, kv)
+	}
+	return filtered
 }
