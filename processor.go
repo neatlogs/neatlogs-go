@@ -2,13 +2,123 @@ package neatlogs
 
 import (
 	"context"
+	"sync"
 
 	"go.opentelemetry.io/otel/attribute"
-
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	oteltrace "go.opentelemetry.io/otel/trace"
 
 	attrs "github.com/neatlogs/neatlogs-go/internal/attributes"
 )
+
+type contextSessionSpanKey struct {
+	traceID oteltrace.TraceID
+	spanID  oteltrace.SpanID
+}
+
+type contextSessionSnapshot struct {
+	sessionID   string
+	sessionName string
+}
+
+// contextSessionStore keeps context-derived session snapshots out of band per
+// pipeline so post-start session.id overrides can drop stale context-inherited
+// session names without consuming OTel span attribute slots.
+type contextSessionStore struct {
+	mu      sync.Mutex
+	closed  bool
+	entries map[contextSessionSpanKey]contextSessionSnapshot
+}
+
+func newContextSessionStore() *contextSessionStore {
+	return &contextSessionStore{
+		entries: make(map[contextSessionSpanKey]contextSessionSnapshot),
+	}
+}
+
+func contextSessionKey(sc oteltrace.SpanContext) (contextSessionSpanKey, bool) {
+	if !sc.SpanID().IsValid() {
+		return contextSessionSpanKey{}, false
+	}
+	return contextSessionSpanKey{traceID: sc.TraceID(), spanID: sc.SpanID()}, true
+}
+
+func (s *contextSessionStore) set(sc oteltrace.SpanContext, snap contextSessionSnapshot) {
+	if s == nil {
+		return
+	}
+	key, ok := contextSessionKey(sc)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	if !s.closed {
+		if s.entries == nil {
+			s.entries = make(map[contextSessionSpanKey]contextSessionSnapshot)
+		}
+		s.entries[key] = snap
+	}
+	s.mu.Unlock()
+}
+
+func (s *contextSessionStore) take(sc oteltrace.SpanContext) (contextSessionSnapshot, bool) {
+	if s == nil {
+		return contextSessionSnapshot{}, false
+	}
+	key, ok := contextSessionKey(sc)
+	if !ok {
+		return contextSessionSnapshot{}, false
+	}
+	s.mu.Lock()
+	snap, found := s.entries[key]
+	if found {
+		delete(s.entries, key)
+	}
+	s.mu.Unlock()
+	return snap, found
+}
+
+func (s *contextSessionStore) delete(sc oteltrace.SpanContext) {
+	if s == nil {
+		return
+	}
+	key, ok := contextSessionKey(sc)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	delete(s.entries, key)
+	s.mu.Unlock()
+}
+
+func (s *contextSessionStore) clear() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	clear(s.entries)
+	s.mu.Unlock()
+}
+
+func (s *contextSessionStore) close() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.closed = true
+	s.entries = nil
+	s.mu.Unlock()
+}
+
+func (s *contextSessionStore) len() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	n := len(s.entries)
+	s.mu.Unlock()
+	return n
+}
 
 // identityProcessor stamps session + end-user identity onto ROOT spans at start
 // time, reading it from the span's start context (where neatlogs.Identify put
@@ -18,7 +128,9 @@ import (
 //
 // Identity is root-only; child spans are skipped (the backend rolls the root's
 // value up to the trace and its session).
-type identityProcessor struct{}
+type identityProcessor struct {
+	contextSessions *contextSessionStore
+}
 
 var _ sdktrace.SpanProcessor = (*identityProcessor)(nil)
 
@@ -48,11 +160,21 @@ func (p *identityProcessor) OnStart(parent context.Context, s sdktrace.ReadWrite
 			s.SetAttributes(attribute.String(attrs.SessionName, ""))
 		}
 	} else if sessionName != "" && effectiveStartSessionID == sessionID {
-		s.SetAttributes(
-			attribute.String(attrs.SessionName, sessionName),
-			attribute.String(internalContextSessionIDKey, sessionID),
-			attribute.String(internalContextSessionNameKey, sessionName),
-		)
+		s.SetAttributes(attribute.String(attrs.SessionName, sessionName))
+		if p.contextSessions != nil && s.IsRecording() && s.SpanContext().IsSampled() {
+			if stampedName, ok := spanAttribute(s, attrs.SessionName); ok &&
+				stampedName.Type() == attribute.STRING &&
+				stampedName.AsString() != "" {
+				recordedSessionID := sessionID
+				if stampedID, hasID := explicitSpanSessionID(s); hasID {
+					recordedSessionID = stampedID
+				}
+				p.contextSessions.set(s.SpanContext(), contextSessionSnapshot{
+					sessionID:   recordedSessionID,
+					sessionName: stampedName.AsString(),
+				})
+			}
+		}
 	}
 	if parentSessionID != "" {
 		s.SetAttributes(attribute.String(attrs.SessionParentID, parentSessionID))
@@ -97,8 +219,17 @@ func spanAttribute(s sdktrace.ReadOnlySpan, key string) (attribute.Value, bool) 
 	return val, found
 }
 
-func (p *identityProcessor) OnEnd(sdktrace.ReadOnlySpan)      {}
-func (p *identityProcessor) Shutdown(context.Context) error   { return nil }
+func (p *identityProcessor) OnEnd(s sdktrace.ReadOnlySpan) {
+	if s != nil && !s.SpanContext().IsSampled() {
+		p.contextSessions.delete(s.SpanContext())
+	}
+}
+
+func (p *identityProcessor) Shutdown(context.Context) error {
+	p.contextSessions.close()
+	return nil
+}
+
 func (p *identityProcessor) ForceFlush(context.Context) error { return nil }
 
 // completionMarkerName is the internal span the backend uses to finalize a

@@ -2,6 +2,7 @@ package neatlogs
 
 import (
 	"context"
+	"net/http"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -1197,5 +1198,266 @@ func TestMask_PostMaskSessionNameDeduplicationAndSanitization(t *testing.T) {
 				t.Errorf("%s session.name runes = %d (present %v), want %d", label, utf8.RuneCountInString(got), ok, maxSessionNameRunes)
 			}
 		}
+	})
+}
+
+func TestRootSpan_SessionIDOverrideAtTightAttributeLimit(t *testing.T) {
+	for _, captureCode := range []string{"true", "false"} {
+		t.Run("capture_code_"+captureCode, func(t *testing.T) {
+			t.Setenv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "3")
+			t.Setenv("NEATLOGS_CAPTURE_CODE_LOCATION", captureCode)
+
+			sink := tracetest.NewInMemoryExporter()
+			client, err := NewClient(context.Background(), Config{WorkflowName: "tight-limit-override"}, WithExporter(sink))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Shutdown(context.Background())
+
+			ctx := Identify(client.Context(context.Background()), IdentifyOptions{
+				SessionID:   "sess_A",
+				SessionName: "Title A",
+			})
+			_, span, end := Trace(ctx, "tight_override_root")
+			span.SetAttributes(attribute.String(attrs.SessionID, "sess_B"))
+			end()
+			if err := client.Flush(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+
+			root := byName(sink, "tight_override_root")
+			if root.Name != "tight_override_root" {
+				t.Fatal("missing tight_override_root")
+			}
+			marker := completionMarkerFor(sink, root)
+			if marker.Name != completionMarkerName {
+				t.Fatal("missing completion marker for tight_override_root")
+			}
+			for label, kvs := range map[string][]attribute.KeyValue{
+				"root":   root.Attributes,
+				"marker": marker.Attributes,
+			} {
+				assertNoInternalSessionAttrs(t, label, kvs)
+				if gotID, ok := attrString(kvs, attrs.SessionID); !ok || gotID != "sess_B" {
+					t.Errorf("%s session.id = %q (present %v), want sess_B", label, gotID, ok)
+				}
+				if gotName, ok := attrString(kvs, attrs.SessionName); ok {
+					t.Errorf("%s retained stale session.name = %q", label, gotName)
+				}
+			}
+			if pending := client.runtime.contextSessions.len(); pending != 0 {
+				t.Fatalf("contextSessions retained %d entries after export, want 0", pending)
+			}
+		})
+	}
+}
+
+func TestRootSpan_SessionNameZeroInternalSlotsAndDatasetCaptureAtLimit(t *testing.T) {
+	t.Setenv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "5")
+	t.Setenv("NEATLOGS_CAPTURE_CODE_LOCATION", "false")
+
+	sink := tracetest.NewInMemoryExporter()
+	telemetry, err := NewClient(context.Background(), Config{WorkflowName: "five-slot-dataset"}, WithExporter(sink))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer telemetry.Shutdown(context.Background())
+
+	datasetClient := datasetTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/abort"):
+			t.Errorf("dataset capture unexpectedly aborted: %s", r.URL.Path)
+			datasetCaptureReply(w, "cancelled")
+		case strings.HasSuffix(r.URL.Path, "/complete"):
+			datasetCaptureReply(w, "queued")
+		default:
+			datasetCaptureReply(w, "recording")
+		}
+	})
+
+	receipt, err := datasetClient.Capture(
+		context.Background(),
+		telemetry,
+		CaptureDatasetOptions{
+			Environment: "ci",
+			Destination: DatasetDestination{DatasetID: datasetTestID},
+		},
+		func(ctx context.Context) error {
+			ctx = Identify(ctx, IdentifyOptions{
+				SessionID:   "sess_A",
+				SessionName: "Title A",
+				EndUserID:   "user_1",
+			})
+			_, root, end := Trace(ctx, "five_slot_root")
+			if err := SetTraceOutput(root, map[string]any{"status": "ok"}); err != nil {
+				end()
+				return err
+			}
+			end()
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("DatasetClient.Capture failed at 5-attribute limit: %v", err)
+	}
+	if receipt.State != "queued" {
+		t.Fatalf("receipt.State = %q, want queued", receipt.State)
+	}
+
+	root := byName(sink, "five_slot_root")
+	if root.Name != "five_slot_root" {
+		t.Fatal("missing five_slot_root")
+	}
+	if root.DroppedAttributes != 0 {
+		t.Fatalf("root.DroppedAttributes = %d, want 0", root.DroppedAttributes)
+	}
+	assertNoInternalSessionAttrs(t, "root", root.Attributes)
+	for key, want := range map[string]string{
+		attrs.SpanKind:    attrs.KindWorkflow,
+		attrs.SessionID:   "sess_A",
+		attrs.SessionName: "Title A",
+		attrs.EndUserID:   "user_1",
+		attrs.TraceOutput: `{"status":"ok"}`,
+	} {
+		if got, ok := attrString(root.Attributes, key); !ok || got != want {
+			t.Errorf("root %s = %q (present %v), want %q", key, got, ok, want)
+		}
+	}
+	marker := completionMarkerFor(sink, root)
+	if marker.Name != completionMarkerName {
+		t.Fatal("missing completion marker")
+	}
+	assertNoInternalSessionAttrs(t, "marker", marker.Attributes)
+	for key, want := range map[string]string{
+		attrs.SessionID:   "sess_A",
+		attrs.SessionName: "Title A",
+		attrs.EndUserID:   "user_1",
+	} {
+		if got, ok := attrString(marker.Attributes, key); !ok || got != want {
+			t.Errorf("marker %s = %q (present %v), want %q", key, got, ok, want)
+		}
+	}
+	if pending := telemetry.runtime.contextSessions.len(); pending != 0 {
+		t.Fatalf("contextSessions retained %d entries after export, want 0", pending)
+	}
+}
+
+func TestRootSpan_IdentifyAttributesTakePriorityOverInferredCodeLocation(t *testing.T) {
+	t.Setenv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "5")
+	t.Setenv("NEATLOGS_CAPTURE_CODE_LOCATION", "true")
+
+	sink := tracetest.NewInMemoryExporter()
+	client, err := NewClient(context.Background(), Config{WorkflowName: "identify-priority"}, WithExporter(sink))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Shutdown(context.Background())
+
+	ctx := Identify(client.Context(context.Background()), IdentifyOptions{
+		SessionID:   "sess_A",
+		SessionName: "Title A",
+		EndUserID:   "user_1",
+	})
+	rootCtx, _, end := Trace(ctx, "priority_root")
+	if _, leaked := manualCodeLocationFromContext(rootCtx); leaked {
+		t.Fatal("Trace leaked internal manual code-location context onto returned child context")
+	}
+	end()
+	if err := client.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	root := byName(sink, "priority_root")
+	if root.Name != "priority_root" {
+		t.Fatal("missing priority_root")
+	}
+	assertNoInternalSessionAttrs(t, "root", root.Attributes)
+	for key, want := range map[string]string{
+		attrs.SpanKind:    attrs.KindWorkflow,
+		attrs.SessionID:   "sess_A",
+		attrs.SessionName: "Title A",
+		attrs.EndUserID:   "user_1",
+	} {
+		if got, ok := attrString(root.Attributes, key); !ok || got != want {
+			t.Errorf("root %s = %q (present %v), want %q", key, got, ok, want)
+		}
+	}
+	if filePath, ok := attrString(root.Attributes, codeFilePathKey); !ok || filepath.Base(filePath) != "trace_test.go" {
+		t.Errorf("expected spare 5th slot to carry inferred %s, got %q (present %v)", codeFilePathKey, filePath, ok)
+	}
+	if pending := client.runtime.contextSessions.len(); pending != 0 {
+		t.Fatalf("contextSessions retained %d entries after export, want 0", pending)
+	}
+}
+
+func TestRootSpan_DefensiveStrippingAndUnsampledOrDisabledNoSessionStoreLeak(t *testing.T) {
+	t.Run("caller supplied internal session marker is stripped without dropping session name", func(t *testing.T) {
+		sink := tracetest.NewInMemoryExporter()
+		client, err := NewClient(context.Background(), Config{WorkflowName: "defensive-strip"}, WithExporter(sink))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Shutdown(context.Background())
+
+		_, _, end := StartSpan(
+			client.Context(context.Background()),
+			"spoofed_internal_root",
+			attrs.KindWorkflow,
+			attribute.String(attrs.SessionID, "sess_real"),
+			attribute.String(attrs.SessionName, "Legit Title"),
+			attribute.String(internalContextSessionIDKey, "sess_spoofed"),
+			attribute.String(internalContextSessionNameKey, "Legit Title"),
+		)
+		end()
+		if err := client.Flush(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		root := byName(sink, "spoofed_internal_root")
+		assertNoInternalSessionAttrs(t, "root", root.Attributes)
+		if got, ok := attrString(root.Attributes, attrs.SessionName); !ok || got != "Legit Title" {
+			t.Errorf("session.name = %q (present %v), want Legit Title", got, ok)
+		}
+	})
+
+	t.Run("unsampled spans never retain context session snapshots", func(t *testing.T) {
+		rate := 0.0
+		sink := tracetest.NewInMemoryExporter()
+		client, err := NewClient(context.Background(), Config{WorkflowName: "unsampled-store", SampleRate: &rate}, WithExporter(sink))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Shutdown(context.Background())
+
+		ctx := Identify(client.Context(context.Background()), IdentifyOptions{
+			SessionID:   "sess_unsampled",
+			SessionName: "Dropped Title",
+		})
+		_, _, end := Trace(ctx, "unsampled_root")
+		if got := client.runtime.contextSessions.len(); got != 0 {
+			t.Fatalf("unsampled span recorded %d context session snapshots, want 0", got)
+		}
+		end()
+		if got := client.runtime.contextSessions.len(); got != 0 {
+			t.Fatalf("unsampled span left %d context session snapshots after end, want 0", got)
+		}
+	})
+
+	t.Run("disabled export leaves context session store nil", func(t *testing.T) {
+		client, err := NewClient(context.Background(), Config{WorkflowName: "disabled-store", DisableExport: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Shutdown(context.Background())
+
+		if client.runtime.contextSessions != nil {
+			t.Fatal("disabled export pipeline should not allocate contextSessionStore")
+		}
+		ctx := Identify(client.Context(context.Background()), IdentifyOptions{
+			SessionID:   "sess_disabled",
+			SessionName: "Disabled Title",
+		})
+		_, _, end := Trace(ctx, "disabled_root")
+		end()
 	})
 }

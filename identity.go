@@ -186,11 +186,12 @@ func sanitizeSessionName(raw string) string {
 	if inToken && pos < len(raw) {
 		extByteLimit := pos + maxSessionNameTokenExtBytes
 		extRuneLimit := len(runes) + maxSessionNameTokenExtRunes
-		truncatedToken := false
+		byteTruncated := false
+		runeTruncated := false
 
 		for pos < len(raw) {
 			if pos >= extByteLimit {
-				truncatedToken = true
+				byteTruncated = true
 				break
 			}
 			r, size := utf8.DecodeRuneInString(raw[pos:])
@@ -208,13 +209,13 @@ func sanitizeSessionName(raw string) string {
 				break
 			}
 			if len(runes) >= extRuneLimit {
-				truncatedToken = true
+				runeTruncated = true
 				break
 			}
 			runes = append(runes, r)
 		}
 
-		if truncatedToken && tokenStart > 0 {
+		if byteTruncated || (runeTruncated && tokenStart > 0) {
 			runes = runes[:tokenStart]
 			for len(runes) > 0 && runes[len(runes)-1] == ' ' {
 				runes = runes[:len(runes)-1]

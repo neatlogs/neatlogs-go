@@ -39,6 +39,7 @@ type normalizingExporter struct {
 	uploads               uploadAuthority
 	captures              *doctorCaptureStore
 	datasetCaptures       *datasetCaptureRegistry
+	contextSessions       *contextSessionStore
 	release               func(int)
 	emitCompletionMarkers bool
 	maskOnce              sync.Once
@@ -75,6 +76,7 @@ func (e *normalizingExporter) ExportSpans(ctx context.Context, spans []trace.Rea
 		}
 		if isHTTPReadOnlySpan(s) {
 			internalmedia.DiscardSpan(s.SpanContext())
+			e.contextSessions.delete(s.SpanContext())
 			continue
 		}
 		stub := tracetest.SpanStubFromReadOnlySpan(s)
@@ -82,7 +84,7 @@ func (e *normalizingExporter) ExportSpans(ctx context.Context, spans []trace.Rea
 			stub.Resource = e.resource
 		}
 		stub.Attributes = e.mapper.Normalize(stub.Attributes)
-		stub.Attributes = reconcileContextSessionName(stub)
+		stub.Attributes = e.reconcileContextSessionName(stub)
 		stub.Attributes = sanitizeSessionNameAttributes(stub.Attributes)
 		stub.Attributes = computeOperationalMetrics(stub, stub.Attributes)
 		stubs = append(stubs, stub)
@@ -270,10 +272,12 @@ func (e *normalizingExporter) discardAndRecord(spans []trace.ReadOnlySpan, stubs
 	for _, span := range spans {
 		if span != nil {
 			internalmedia.DiscardSpan(span.SpanContext())
+			e.contextSessions.delete(span.SpanContext())
 		}
 	}
 	for index := range stubs {
 		internalmedia.DiscardSpan(stubs[index].SpanContext)
+		e.contextSessions.delete(stubs[index].SpanContext)
 	}
 	e.recordFailure(len(spans) + len(stubs))
 }
@@ -343,20 +347,21 @@ func callMaskSafely(mask MaskFunc, ctx context.Context, data SpanData) (masked *
 }
 
 func (e *normalizingExporter) Shutdown(ctx context.Context) error {
+	e.contextSessions.clear()
 	return e.next.Shutdown(ctx)
 }
 
-// reconcileContextSessionName strips internal context-tracking markers stamped
-// by identityProcessor.OnStart and drops a context-inherited neatlogs.session.name
-// when the root span's post-normalization neatlogs.session.id no longer matches
-// the context session ID and neatlogs.session.name was not explicitly changed.
-func reconcileContextSessionName(stub spanStub) []attribute.KeyValue {
+// reconcileContextSessionName consumes the out-of-band context session snapshot
+// recorded by identityProcessor.OnStart, drops a context-inherited
+// neatlogs.session.name when the root span's post-normalization
+// neatlogs.session.id no longer matches the context session ID and
+// neatlogs.session.name was not explicitly changed, and defensively strips any
+// caller-supplied internal session markers.
+func (e *normalizingExporter) reconcileContextSessionName(stub spanStub) []attribute.KeyValue {
+	snap, hasSnapshot := e.contextSessions.take(stub.SpanContext)
+
 	var (
 		hasInternalMarker  bool
-		hasCtxSessionID    bool
-		ctxSessionID       string
-		hasCtxSessionName  bool
-		ctxSessionName     string
 		hasPostSessionID   bool
 		postSessionIDVal   attribute.Value
 		hasPostSessionName bool
@@ -364,18 +369,8 @@ func reconcileContextSessionName(stub spanStub) []attribute.KeyValue {
 	)
 	for _, kv := range stub.Attributes {
 		switch string(kv.Key) {
-		case internalContextSessionIDKey:
+		case internalContextSessionIDKey, internalContextSessionNameKey:
 			hasInternalMarker = true
-			if kv.Value.Type() == attribute.STRING {
-				hasCtxSessionID = true
-				ctxSessionID = kv.Value.AsString()
-			}
-		case internalContextSessionNameKey:
-			hasInternalMarker = true
-			if kv.Value.Type() == attribute.STRING {
-				hasCtxSessionName = true
-				ctxSessionName = kv.Value.AsString()
-			}
 		case attributes.SessionID:
 			hasPostSessionID = true
 			postSessionIDVal = kv.Value
@@ -384,23 +379,24 @@ func reconcileContextSessionName(stub spanStub) []attribute.KeyValue {
 			postSessionNameVal = kv.Value
 		}
 	}
-	if !hasInternalMarker {
-		return stub.Attributes
-	}
 
 	dropContextSessionName := false
-	if !stub.Parent.IsValid() && hasCtxSessionID {
+	if hasSnapshot && !stub.Parent.IsValid() {
 		sessionIDMatches := false
 		if !hasPostSessionID {
-			sessionIDMatches = ctxSessionID == ""
+			sessionIDMatches = snap.sessionID == ""
 		} else if postSessionIDVal.Type() == attribute.STRING {
-			sessionIDMatches = postSessionIDVal.AsString() == ctxSessionID
+			sessionIDMatches = postSessionIDVal.AsString() == snap.sessionID
 		}
-		if !sessionIDMatches && hasPostSessionName && hasCtxSessionName &&
+		if !sessionIDMatches && hasPostSessionName &&
 			postSessionNameVal.Type() == attribute.STRING &&
-			postSessionNameVal.AsString() == ctxSessionName {
+			postSessionNameVal.AsString() == snap.sessionName {
 			dropContextSessionName = true
 		}
+	}
+
+	if !hasInternalMarker && !dropContextSessionName {
+		return stub.Attributes
 	}
 
 	filtered := make([]attribute.KeyValue, 0, len(stub.Attributes))

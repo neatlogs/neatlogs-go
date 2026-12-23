@@ -434,6 +434,58 @@ func TestSanitizeSessionName_BoundaryStraddlingAndPaddingSecrets(t *testing.T) {
 			t.Fatalf("got %q, want %q", got, "SafeTitle")
 		}
 	})
+
+	t.Run("first token byte-padded secrets at tokenStart 0 return empty without leaking prefix", func(t *testing.T) {
+		cases := []struct {
+			name string
+			raw  string
+		}{
+			{
+				name: "sk prefix + NUL byte padding",
+				raw:  "sk-1234567890abcde" + strings.Repeat("\x00", maxSessionNameRawBytes+maxSessionNameTokenExtBytes+100) + "f",
+			},
+			{
+				name: "AKIA prefix + NUL byte padding",
+				raw:  "AKIA0123456789ABCDE" + strings.Repeat("\x00", maxSessionNameRawBytes+maxSessionNameTokenExtBytes+100) + "F",
+			},
+			{
+				name: "leading spaces + ghp prefix + zero-width space padding",
+				raw:  strings.Repeat(" ", 65530) + "ghp_1234567890abcdefghi" + strings.Repeat("\u200b", 1500) + "j",
+			},
+			{
+				name: "sk prefix + bidi control padding",
+				raw:  "sk-1234567890abcde" + strings.Repeat("\u202e", 25000) + "f",
+			},
+			{
+				name: "sk prefix + invalid UTF-8 byte padding",
+				raw:  "sk-1234567890abcde" + strings.Repeat("\xff", maxSessionNameRawBytes+maxSessionNameTokenExtBytes+100) + "f",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := sanitizeSessionName(tc.raw)
+				if got != "" {
+					t.Fatalf("got %q, want empty string (zero secret prefix leaked)", got)
+				}
+			})
+		}
+	})
+
+	t.Run("first token printable non-secret space-free overflow retains 255 runes fail-open", func(t *testing.T) {
+		asciiHuge := strings.Repeat("a", 2<<20)
+		if got := sanitizeSessionName(asciiHuge); got != strings.Repeat("a", maxSessionNameRunes) {
+			t.Fatalf("ascii huge rune count = %d, want %d", utf8.RuneCountInString(got), maxSessionNameRunes)
+		}
+		emojiHuge := strings.Repeat("🚀", 2000)
+		if got := sanitizeSessionName(emojiHuge); got != strings.Repeat("🚀", maxSessionNameRunes) {
+			t.Fatalf("emoji huge rune count = %d, want %d", utf8.RuneCountInString(got), maxSessionNameRunes)
+		}
+		// A secret starting at rune 0 inside an oversized printable token still matches and scrubs.
+		secretHuge := "sk-" + strings.Repeat("a", 2000)
+		if got := sanitizeSessionName(secretHuge); got != redactedSessionToken {
+			t.Fatalf("secret huge = %q, want %q", got, redactedSessionToken)
+		}
+	})
 }
 
 func TestIdentify_SessionNameResetAndPreservation(t *testing.T) {

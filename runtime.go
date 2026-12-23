@@ -37,6 +37,7 @@ type sdkRuntime struct {
 	workflowName          string
 	delivery              *deliveryDiagnostics
 	media                 *internalmedia.Store
+	contextSessions       *contextSessionStore
 	captures              *doctorCaptureStore
 	datasetCaptures       *datasetCaptureRegistry
 	datasetCaptureEnabled bool
@@ -81,7 +82,7 @@ func (r *sdkRuntime) startSpan(
 		return startNoopSpan(ctx, name, options...)
 	}
 	_, span := r.tracer.Start(privateStartContext(ctx, r), name, options...)
-	return withPrivateTraceContext(ctx, span.SpanContext(), r), span, func() { span.End() }
+	return withPrivateTraceContext(withoutManualCodeLocation(ctx), span.SpanContext(), r), span, func() { span.End() }
 }
 
 // startProviderSpan starts the optional auto-root and provider span under one
@@ -123,12 +124,13 @@ func startNoopSpan(
 	name string,
 	options ...trace.SpanStartOption,
 ) (context.Context, trace.Span, func()) {
+	cleanCtx := withoutManualCodeLocation(ctx)
 	_, span := noopTP.Tracer(tracerName, trace.WithInstrumentationVersion(Version)).Start(
-		trace.ContextWithSpanContext(ctx, trace.SpanContext{}),
+		trace.ContextWithSpanContext(cleanCtx, trace.SpanContext{}),
 		name,
 		options...,
 	)
-	return ctx, span, func() { span.End() }
+	return cleanCtx, span, func() { span.End() }
 }
 
 func (r *sdkRuntime) forceFlush(ctx context.Context) error {
@@ -190,6 +192,9 @@ func (r *sdkRuntime) shutdown(ctx context.Context, reason string) error {
 	err := r.provider.Shutdown(ctx)
 	if r.media != nil {
 		r.media.Close()
+	}
+	if r.contextSessions != nil {
+		r.contextSessions.close()
 	}
 	if r.captures != nil {
 		r.captures.clear()
