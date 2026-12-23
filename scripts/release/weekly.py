@@ -46,23 +46,42 @@ def required_root(module: str) -> str:
     return match.group(1)
 
 
-def plan() -> dict:
+def plan(merged: bool = False) -> dict:
+    """Decide which modules to tag, and whether the add-ons need a new root.
+
+    The daily run tags an add-on only once its go.mod requires the newest root
+    version. Until then `bump` asks for a pull request that updates it.
+
+    `merged` finishes the add-on release that a merge just approved, on the root
+    version its go.mod names. A newer root, tagged or not, waits for the daily
+    run, so it can never hold back a release that was already approved.
+    """
     tags = {name: latest(prefix) for name, prefix in MODULES.items()}
-    release_root = changed(tags["root"][0], *ROOT_PATHS)
+    release_root = not merged and changed(tags["root"][0], *ROOT_PATHS)
     root_version = tags["root"][1] if release_root else tags["root"][0]
     result = {"root": {"release": release_root, "version": root_version, "baseline": tags["root"][0]}}
+    bump = False
     for name in ("adk", "genai"):
         baseline, next_version = tags[name]
-        release = changed(baseline, f"contrib/{name}") or required_root(name) != root_version
+        required = required_root(name)
+        if merged and changed(baseline, f"contrib/{name}/go.mod"):
+            # Fails unless that root is a released version from main.
+            git("merge-base", "--is-ancestor", f"refs/tags/{required}", "HEAD")
+            current = True
+        else:
+            current = required == root_version
+        bump = bump or not (merged or current)
+        release = current and changed(baseline, f"contrib/{name}")
         result[name] = {"release": release, "version": next_version if release else baseline[len(MODULES[name]):],
-                        "baseline": baseline, "root_dependency": root_version}
+                        "baseline": baseline}
+    result["bump"] = bump
     result["action"] = "publish" if any(result[name]["release"] for name in MODULES) else "skip"
     return result
 
 
 if __name__ == "__main__":
     try:
-        print(json.dumps(plan(), sort_keys=True))
+        print(json.dumps(plan(merged="--merged" in sys.argv[1:]), sort_keys=True))
     except (ValueError, RuntimeError, subprocess.CalledProcessError, OSError) as error:
         print(f"daily Go release planning failed: {error}", file=sys.stderr)
         sys.exit(1)

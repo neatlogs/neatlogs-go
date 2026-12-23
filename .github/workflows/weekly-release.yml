@@ -1,8 +1,19 @@
 name: Daily Go module release
 
+# How a release happens:
+#   1. The daily run tags the root module when its code on main has changed.
+#   2. The ADK and GenAI add-ons must then require that root version, so open-pr
+#      opens a pull request that updates them.
+#   3. A person approves and merges it. That is the only manual step.
+#   4. The merge starts this workflow again, which tags the add-ons.
+# Nothing here pushes to main. Jobs that hold the release credential run only on
+# main, and never build or test anything.
 on:
   schedule:
     - cron: '31 8 * * *'
+  push:
+    branches: [main]
+    paths: ['contrib/*/go.mod']
   workflow_dispatch:
 
 permissions:
@@ -13,12 +24,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
+  plan:
+    name: Decide which modules are due
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 10
     outputs:
       action: ${{ steps.plan.outputs.action }}
+      bump: ${{ steps.plan.outputs.bump }}
       root_release: ${{ steps.plan.outputs.root_release }}
       root_version: ${{ steps.plan.outputs.root_version }}
       adk_release: ${{ steps.plan.outputs.adk_release }}
@@ -26,157 +39,200 @@ jobs:
       genai_release: ${{ steps.plan.outputs.genai_release }}
       genai_version: ${{ steps.plan.outputs.genai_version }}
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
           persist-credentials: false
-
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: true
 
       - name: Plan the three module releases
         id: plan
         shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/release/weekly.py > "$RUNNER_TEMP/release-plan.json"
-          cat "$RUNNER_TEMP/release-plan.json"
-          for field in action root.release root.version adk.release adk.version genai.release genai.version; do
+          # A merge finishes the add-on release it approved, on the root version
+          # it names. Newer root changes and versions wait for the daily run.
+          args=()
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then args+=(--merged); fi
+          python3 scripts/release/weekly.py "${args[@]}" | tee "$RUNNER_TEMP/release-plan.json"
+          for field in action bump root.release root.version adk.release adk.version genai.release genai.version; do
             key=${field//./_}
             echo "$key=$(jq -r ".$field" "$RUNNER_TEMP/release-plan.json")" >> "$GITHUB_OUTPUT"
           done
 
-      - name: Check release App configuration
-        if: steps.plan.outputs.action == 'publish'
-        shell: bash
-        env:
-          RELEASE_APP_ID: ${{ secrets.RELEASE_APP_ID }}
-          RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-        run: |
-          test -n "$RELEASE_APP_ID" || { echo 'RELEASE_APP_ID is missing' >&2; exit 1; }
-          test -n "$RELEASE_APP_PRIVATE_KEY" || { echo 'RELEASE_APP_PRIVATE_KEY is missing' >&2; exit 1; }
-
-      - name: Create a repository-scoped release token
-        if: steps.plan.outputs.action == 'publish'
-        id: release-token
-        uses: actions/create-github-app-token@v2
+  test:
+    name: Test the modules being released
+    needs: plan
+    if: needs.plan.outputs.action == 'publish'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      # actions/checkout v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          app-id: ${{ secrets.RELEASE_APP_ID }}
-          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-          permission-contents: write
+          persist-credentials: false
 
-      - name: Validate and tag the root module first
-        if: steps.plan.outputs.root_release == 'true'
+      # actions/setup-go v6.5.0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test and vet the root module
+        if: needs.plan.outputs.root_release == 'true'
         shell: bash
-        env:
-          RELEASE_TOKEN: ${{ steps.release-token.outputs.token }}
-          ROOT_VERSION: ${{ steps.plan.outputs.root_version }}
         run: |
           set -euo pipefail
           GOWORK=off go test -mod=readonly ./...
           GOWORK=off go vet ./...
           go build ./cmd/neatlogs
-          git config user.name 'neatlogs-release[bot]'
-          git config user.email 'neatlogs-release[bot]@users.noreply.github.com'
-          git remote set-url origin "https://x-access-token:${RELEASE_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git tag -a "$ROOT_VERSION" -m "Release root module $ROOT_VERSION"
-          git push origin "refs/tags/${ROOT_VERSION}"
 
-      - name: Update and test contrib and example modules
-        if: steps.plan.outputs.adk_release == 'true' || steps.plan.outputs.genai_release == 'true'
+      - name: Test and vet the add-ons and their examples
         shell: bash
         env:
-          ROOT_VERSION: ${{ steps.plan.outputs.root_version }}
-          ADK_RELEASE: ${{ steps.plan.outputs.adk_release }}
-          GENAI_RELEASE: ${{ steps.plan.outputs.genai_release }}
+          ADK_RELEASE: ${{ needs.plan.outputs.adk_release }}
+          GENAI_RELEASE: ${{ needs.plan.outputs.genai_release }}
         run: |
           set -euo pipefail
-          for module in adk genai; do
-            if [[ "$module" == adk && "$ADK_RELEASE" != true ]] ||
-               [[ "$module" == genai && "$GENAI_RELEASE" != true ]]; then
-              continue
-            fi
+          modules=()
+          if [[ "$ADK_RELEASE" == true ]]; then modules+=(contrib/adk examples/adk); fi
+          if [[ "$GENAI_RELEASE" == true ]]; then modules+=(contrib/genai examples/genai); fi
+          for module in "${modules[@]}"; do
             (
-              cd "contrib/$module"
-              go mod edit -require="github.com/neatlogs/neatlogs-go@${ROOT_VERSION}"
-              GOWORK=off GOPROXY=direct go mod tidy
+              cd "$module"
               GOWORK=off GOPROXY=direct go test -mod=readonly ./...
               GOWORK=off GOPROXY=direct go vet ./...
             )
           done
-          for module in adk genai; do
-            (
-              cd "examples/$module"
-              go mod edit -require="github.com/neatlogs/neatlogs-go@${ROOT_VERSION}"
-              GOWORK=off GOPROXY=direct go mod tidy
-              GOWORK=off GOPROXY=direct go test -mod=readonly ./...
-              GOWORK=off GOPROXY=direct go vet ./...
-            )
-          done
-          git diff --check
-          git diff --name-only | awk '/^(contrib|examples)\/(adk|genai)\/go\.(mod|sum)$/ {next} {print; bad=1} END {exit bad}'
 
-      - name: Commit updated dependencies and tag contrib modules
-        if: steps.plan.outputs.adk_release == 'true' || steps.plan.outputs.genai_release == 'true'
+  tag:
+    name: Tag the released modules
+    needs: [plan, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    steps:
+      # actions/checkout v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Create a repository-scoped release token
+        id: release-token
+        # actions/create-github-app-token v2.2.2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Tag the exact release source
         shell: bash
         env:
           RELEASE_TOKEN: ${{ steps.release-token.outputs.token }}
-          ADK_RELEASE: ${{ steps.plan.outputs.adk_release }}
-          ADK_VERSION: ${{ steps.plan.outputs.adk_version }}
-          GENAI_RELEASE: ${{ steps.plan.outputs.genai_release }}
-          GENAI_VERSION: ${{ steps.plan.outputs.genai_version }}
+          ROOT_RELEASE: ${{ needs.plan.outputs.root_release }}
+          ROOT_VERSION: ${{ needs.plan.outputs.root_version }}
+          ADK_RELEASE: ${{ needs.plan.outputs.adk_release }}
+          ADK_VERSION: ${{ needs.plan.outputs.adk_version }}
+          GENAI_RELEASE: ${{ needs.plan.outputs.genai_release }}
+          GENAI_VERSION: ${{ needs.plan.outputs.genai_version }}
         run: |
           set -euo pipefail
           git config user.name 'neatlogs-release[bot]'
           git config user.email 'neatlogs-release[bot]@users.noreply.github.com'
           git remote set-url origin "https://x-access-token:${RELEASE_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git add contrib/adk/go.mod contrib/adk/go.sum contrib/genai/go.mod contrib/genai/go.sum examples/adk/go.mod examples/adk/go.sum examples/genai/go.mod examples/genai/go.sum
-          if ! git diff --cached --quiet; then
-            git diff --cached --check
-            git commit -m 'chore(release): update module root dependencies'
-            # A concurrent merge stops this release before any contrib tag is made.
-            git push origin HEAD:refs/heads/main
+          push_tag() {
+            if git rev-parse --verify "refs/tags/$1^{commit}" >/dev/null 2>&1; then
+              test "$(git rev-list -n 1 "$1")" = "$(git rev-parse HEAD)" || {
+                echo "Existing $1 points to another commit" >&2; exit 1;
+              }
+            else
+              git tag -a "$1" -m "$2"
+            fi
+            git push origin "refs/tags/$1"
+            git ls-remote --exit-code --tags origin "refs/tags/$1" >/dev/null
+          }
+          if [[ "$ROOT_RELEASE" == true ]]; then
+            push_tag "$ROOT_VERSION" "Release root module ${ROOT_VERSION}"
           fi
-          git diff --exit-code
           if [[ "$ADK_RELEASE" == true ]]; then
-            tag="contrib/adk/${ADK_VERSION}"
-            git tag -a "$tag" -m "Release ADK module ${ADK_VERSION}"
-            git push origin "refs/tags/${tag}"
+            push_tag "contrib/adk/${ADK_VERSION}" "Release ADK module ${ADK_VERSION}"
           fi
           if [[ "$GENAI_RELEASE" == true ]]; then
-            tag="contrib/genai/${GENAI_VERSION}"
-            git tag -a "$tag" -m "Release GenAI module ${GENAI_VERSION}"
-            git push origin "refs/tags/${tag}"
+            push_tag "contrib/genai/${GENAI_VERSION}" "Release GenAI module ${GENAI_VERSION}"
           fi
 
-      - name: Verify remote module tags
-        if: steps.plan.outputs.action == 'publish'
+  open-pr:
+    name: Open the add-on release pull request
+    needs: [plan, tag]
+    # A root version being released now must be tagged before anything can
+    # require it. When nothing is being released, the tag job is skipped.
+    if: >-
+      !cancelled() && needs.plan.outputs.bump == 'true' &&
+      (needs.tag.result == 'success' || needs.plan.outputs.action == 'skip')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    steps:
+      # actions/checkout v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # actions/setup-go v6.5.0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Require the released root version
         shell: bash
         env:
-          ROOT_RELEASE: ${{ steps.plan.outputs.root_release }}
-          ROOT_VERSION: ${{ steps.plan.outputs.root_version }}
-          ADK_RELEASE: ${{ steps.plan.outputs.adk_release }}
-          ADK_VERSION: ${{ steps.plan.outputs.adk_version }}
-          GENAI_RELEASE: ${{ steps.plan.outputs.genai_release }}
-          GENAI_VERSION: ${{ steps.plan.outputs.genai_version }}
+          ROOT_VERSION: ${{ needs.plan.outputs.root_version }}
         run: |
           set -euo pipefail
-          if [[ "$ROOT_RELEASE" == true ]]; then
-            git ls-remote --exit-code --tags origin "refs/tags/${ROOT_VERSION}" >/dev/null
-          fi
-          if [[ "$ADK_RELEASE" == true ]]; then
-            git ls-remote --exit-code --tags origin "refs/tags/contrib/adk/${ADK_VERSION}" >/dev/null
-          fi
-          if [[ "$GENAI_RELEASE" == true ]]; then
-            git ls-remote --exit-code --tags origin "refs/tags/contrib/genai/${GENAI_VERSION}" >/dev/null
-          fi
+          for module in contrib/adk contrib/genai examples/adk examples/genai; do
+            (
+              cd "$module"
+              go mod edit -require="github.com/neatlogs/neatlogs-go@${ROOT_VERSION}"
+              GOWORK=off GOPROXY=direct go mod tidy
+            )
+          done
+
+      - name: Create a repository-scoped release token
+        id: release-token
+        # actions/create-github-app-token v2.2.2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Open the pull request
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.release-token.outputs.token }}
+          ROOT_VERSION: ${{ needs.plan.outputs.root_version }}
+        run: |
+          set -euo pipefail
+          git config user.name 'neatlogs-release[bot]'
+          git config user.email 'neatlogs-release[bot]@users.noreply.github.com'
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          body="Releases the ADK and GenAI add-ons on root module \`${ROOT_VERSION}\`, which is already tagged.
+
+          **Approve and merge to release.** The add-ons are tagged on merge; there is nothing to run by hand. If GitHub says the branch is out of date, click **Update branch** first. To hold the release, leave this open or close it.
+
+          - This pull request should change only \`go.mod\` and \`go.sum\` in \`contrib/\` and \`examples/\`. Do not approve it if it changes anything else."
+          scripts/release/open-release-pr.sh \
+            "release-app/addons-${ROOT_VERSION}" "chore(release): Go add-ons on ${ROOT_VERSION}" "$body" \
+            {contrib,examples}/{adk,genai}/go.{mod,sum}
 
   notify:
     name: Notify Slack after verified Go module tags
-    needs: release
-    if: needs.release.result == 'success' && needs.release.outputs.action == 'publish'
+    needs: [plan, tag]
     runs-on: ubuntu-latest
     permissions: {}
     steps:
@@ -185,12 +241,12 @@ jobs:
         env:
           # Incoming webhooks are channel-bound; configure this one for #released-artifacts (C0C6P2PU1UN).
           SLACK_WEBHOOK_URL: ${{ secrets.RELEASE_SLACK_WEBHOOK_URL }}
-          ROOT_RELEASE: ${{ needs.release.outputs.root_release }}
-          ROOT_VERSION: ${{ needs.release.outputs.root_version }}
-          ADK_RELEASE: ${{ needs.release.outputs.adk_release }}
-          ADK_VERSION: ${{ needs.release.outputs.adk_version }}
-          GENAI_RELEASE: ${{ needs.release.outputs.genai_release }}
-          GENAI_VERSION: ${{ needs.release.outputs.genai_version }}
+          ROOT_RELEASE: ${{ needs.plan.outputs.root_release }}
+          ROOT_VERSION: ${{ needs.plan.outputs.root_version }}
+          ADK_RELEASE: ${{ needs.plan.outputs.adk_release }}
+          ADK_VERSION: ${{ needs.plan.outputs.adk_version }}
+          GENAI_RELEASE: ${{ needs.plan.outputs.genai_release }}
+          GENAI_VERSION: ${{ needs.plan.outputs.genai_version }}
         run: |
           set -euo pipefail
           test -n "$SLACK_WEBHOOK_URL" || { echo 'RELEASE_SLACK_WEBHOOK_URL is missing' >&2; exit 1; }

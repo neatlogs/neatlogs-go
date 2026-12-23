@@ -26,6 +26,9 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Test the release scripts
+        run: python3 -m unittest discover --start-directory scripts/release
+
       - name: Test every workspace module
         shell: bash
         run: |
