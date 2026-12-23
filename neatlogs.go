@@ -84,6 +84,11 @@ type Config struct {
 	// Tags are attached to every span as a resource attribute.
 	Tags []string
 
+	// Release is the deployed version of your application, ideally its full
+	// git commit SHA. Falls back to NEATLOGS_RELEASE. A full SHA is also
+	// recorded as the running commit (vcs.ref.head.revision).
+	Release string
+
 	// Debug enables verbose diagnostics on stderr.
 	Debug bool
 
@@ -341,10 +346,11 @@ func initializationSignature(cfg Config, options initOptions) string {
 	}
 	keyDigest := sha256.Sum256([]byte(apiKey))
 	return fmt.Sprintf(
-		"key=%x|endpoint=%s|workflow=%s|tags=%q|debug=%t|rate=%g|disable=%t|uploads=%s|mask=%s|exporter=%s|signals=%t/%t|doctor=%t",
+		"key=%x|endpoint=%s|workflow=%s|release=%q|tags=%q|debug=%t|rate=%g|disable=%t|uploads=%s|mask=%s|exporter=%s|signals=%t/%t|doctor=%t",
 		keyDigest,
 		endpoint,
 		resolvedWorkflowNameFrom(cfg),
+		resolvedRelease(cfg),
 		strings.Join(cfg.Tags, "\x00"),
 		cfg.Debug,
 		rate,
@@ -456,10 +462,11 @@ func buildSDKRuntime(ctx context.Context, cfg Config, io initOptions) (*sdkRunti
 		}
 	}
 	datasetCaptures := newDatasetCaptureRegistry()
+	spanResource := buildResource(ctx, cfg, io.doctorProbe)
 	var tpOpts []sdktrace.TracerProviderOption
 	tpOpts = append(
 		tpOpts,
-		sdktrace.WithResource(buildResource(ctx, cfg, io.doctorProbe)),
+		sdktrace.WithResource(spanResource),
 		sdktrace.WithSampler(datasetCaptureSampler{base: sdktrace.ParentBased(sdktrace.TraceIDRatioBased(sampleRate)), registry: datasetCaptures}),
 	)
 
@@ -494,7 +501,8 @@ func buildSDKRuntime(ctx context.Context, cfg Config, io initOptions) (*sdkRunti
 		queue := newDeliveryQueue(defaultMaxQueueSize, delivery)
 		batchProcessor := sdktrace.NewBatchSpanProcessor(
 			&normalizingExporter{
-				next: byteLimited, mapper: attributes.Default(), mask: cfg.Mask,
+				resource: spanResource,
+				next:     byteLimited, mapper: attributes.Default(), mask: cfg.Mask,
 				delivery: delivery, uploads: uploads, captures: captures, release: queue.release, datasetCaptures: datasetCaptures,
 				emitCompletionMarkers: true,
 			},
@@ -513,6 +521,7 @@ func buildSDKRuntime(ctx context.Context, cfg Config, io initOptions) (*sdkRunti
 	lifecycle := newActiveSpanRegistry()
 	tp.RegisterSpanProcessor(lifecycle)
 	tp.RegisterSpanProcessor(&identityProcessor{})
+	tp.RegisterSpanProcessor(newCodeProvenanceProcessor())
 	runtime := newSDKRuntime(tp, lifecycle, resolvedWorkflowNameFrom(cfg), io.delivery, mediaStore, captures)
 	runtime.datasetCaptures = datasetCaptures
 	runtime.datasetCaptureEnabled = !disable && sampleRate == 1
@@ -578,9 +587,10 @@ func buildResource(ctx context.Context, cfg Config, doctorProbe bool) *resource.
 
 	attrs := []attribute.KeyValue{
 		semconv.ServiceName(workflow),
-		semconv.ServiceVersion(Version),
+		attribute.String(attributes.SDKVersion, Version),
 		attribute.String(attributes.WorkflowName, workflow),
 	}
+	// service.version stays the application's own (OTEL_RESOURCE_ATTRIBUTES).
 	if doctorProbe {
 		attrs = append(attrs,
 			attribute.Bool("neatlogs.doctor", true),
@@ -606,9 +616,9 @@ func buildResource(ctx context.Context, cfg Config, doctorProbe bool) *resource.
 	// unrelated resource values such as neatlogs.verification.marker survive.
 	merged, err := resource.Merge(base, resource.NewSchemaless(attrs...))
 	if err != nil {
-		return resource.NewSchemaless(attrs...)
+		merged = resource.NewSchemaless(attrs...)
 	}
-	return merged
+	return withVCS(merged, resolvedRelease(cfg), defaultVCSSources())
 }
 
 // defaultWorkflowName derives a workflow name from the source file that called

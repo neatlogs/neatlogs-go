@@ -104,6 +104,7 @@ const KindRetriever = "retriever"
 // Workflow and session attributes.
 const (
 	WorkflowName       = "neatlogs.workflow_name"
+	SDKVersion         = "neatlogs.sdk.version"
 	SessionID          = "neatlogs.session.id"
 	SessionName        = "neatlogs.session.name"
 	SessionParentID    = "neatlogs.session.parent_id"
